@@ -22,10 +22,12 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from forensics.analyzer_simple import analyze_trace, text_contains_entity
-from forensics.documents import read_document
+from forensics.config import get_settings
+from forensics.documents import resolve_document_text
 from forensics.eval_simple import create_eval_cases_from_confirmed_flags
 from forensics.models import FailureCategory, Flag, Trace
-from forensics.storage import Storage
+from forensics.storage import get_storage
+from forensics.storage_base import StorageBase
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Page Config & Styles
@@ -114,12 +116,6 @@ header {visibility: hidden;}
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-@st.cache_resource
-def get_storage() -> Storage:
-    """Get storage instance (cached)."""
-    return Storage()
-
-
 @st.cache_data(ttl=30)
 def load_traces(limit: int = 200) -> list:
     """Load all traces from storage."""
@@ -135,8 +131,6 @@ def load_labels() -> dict:
     the process CWD was not the repository root, so every classification was
     judged without ground truth.
     """
-    from forensics.config import get_settings
-
     labels_path = Path(get_settings().dataset_dir) / "labels.json"
     if labels_path.exists():
         with open(labels_path) as f:
@@ -199,19 +193,10 @@ def get_category_display(category: str) -> str:
 def safe_json_loads(json_str: str) -> dict:
     """Safely parse JSON, returning dict on failure."""
     try:
-        return json.loads(json_str) if json_str else {}
-    except Exception:
+        value = json.loads(json_str) if json_str else {}
+        return value if isinstance(value, dict) else {"_raw": value}
+    except ValueError:
         return {"_raw": json_str}
-
-
-def load_doc_text(doc_id: str) -> str:
-    """Load a document's text, dataset first then API uploads.
-
-    Goes through `forensics.documents`, which validates the id and contains the
-    resolved path, so a trace carrying `doc_id="../../etc/passwd"` cannot read
-    the host filesystem through this viewer.
-    """
-    return read_document(doc_id) or ""
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -360,12 +345,8 @@ def render_span_detail(
         st.metric("Status", status_str(span.status).title())
 
     # Input / Output / Prompt / Raw Response
-    try:
-        input_data = safe_json_loads(span.input_json)
-        output_data = safe_json_loads(span.output_json)
-    except Exception:
-        input_data = {"_raw": span.input_json}
-        output_data = {"_raw": span.output_json}
+    input_data = safe_json_loads(span.input_json)
+    output_data = safe_json_loads(span.output_json)
 
     tabs = st.tabs(["📥 Input", "📤 Output", "💬 Prompt", "📄 Raw Response"])
 
@@ -377,13 +358,25 @@ def render_span_detail(
 
     with tabs[2]:
         if span.prompt:
-            st.text_area("Prompt sent to LLM", span.prompt, height=200, disabled=True)
+            st.text_area(
+                "Prompt sent to LLM",
+                span.prompt,
+                height=200,
+                disabled=True,
+                key=f"prompt_{span.span_id}",
+            )
         else:
             st.info("No prompt recorded")
 
     with tabs[3]:
         if span.raw_response:
-            st.text_area("Raw LLM Response", span.raw_response, height=200, disabled=True)
+            st.text_area(
+                "Raw LLM Response",
+                span.raw_response,
+                height=200,
+                disabled=True,
+                key=f"response_{span.span_id}",
+            )
         else:
             st.info("No raw response recorded")
 
@@ -441,10 +434,7 @@ def render_diff_view(trace: Trace, doc_text: str, labels: dict) -> None:
     st.write(msg)
 
     for span in trace.spans:
-        try:
-            output_data = safe_json_loads(span.output_json)
-        except Exception:
-            output_data = {}
+        output_data = safe_json_loads(span.output_json)
 
         if span.step_name == "classification":
             actual_type = output_data.get("document_type", "unknown")
@@ -488,13 +478,27 @@ def render_diff_view(trace: Trace, doc_text: str, labels: dict) -> None:
         elif span.step_name == "intake":
             cleaned = output_data.get("cleaned_text", "")
             st.markdown(f"**Cleaned Text ({len(cleaned)} chars)**")
-            st.text_area("", cleaned[:500], height=100, disabled=True, key=f"intake_{span.span_id}")
+            st.text_area(
+                "Cleaned document text",
+                cleaned[:500],
+                label_visibility="collapsed",
+                height=100,
+                disabled=True,
+                key=f"intake_{span.span_id}",
+            )
 
         elif span.step_name == "summarization":
             summary = output_data.get("summary", "")
             key_points = output_data.get("key_points", [])
             st.markdown("**Summary**")
-            st.text_area("", summary, height=100, disabled=True, key=f"summ_{span.span_id}")
+            st.text_area(
+                "Document summary",
+                summary,
+                label_visibility="collapsed",
+                height=100,
+                disabled=True,
+                key=f"summ_{span.span_id}",
+            )
             if key_points:
                 st.markdown("**Key Points**")
                 for kp in key_points:
@@ -506,7 +510,7 @@ def render_diff_view(trace: Trace, doc_text: str, labels: dict) -> None:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def render_flag_interface(trace: Trace, diagnosis, storage: Storage, doc_text: str) -> None:
+def render_flag_interface(trace: Trace, diagnosis, storage: StorageBase, doc_text: str) -> None:
     """Render flagging interface with confirm/override."""
     st.divider()
     st.subheader("🚩 Flag & Diagnosis")
@@ -515,13 +519,14 @@ def render_flag_interface(trace: Trace, diagnosis, storage: Storage, doc_text: s
 
     with col1:
         # Flag button
-        if st.button("🚩 Flag This Trace", type="primary", use_container_width=True):
+        if st.button("🚩 Flag This Trace", type="primary", width="stretch"):
             # Link the flag to the current diagnosis so the flag→eval path can
             # trace back to a specific analyzer verdict.
             flag = Flag(
                 trace_id=trace.trace_id,
                 user_id="streamlit_user",
                 note="Flagged via Streamlit UI for review",
+                tenant_id=trace.tenant_id,
                 diagnosis_id=diagnosis.diagnosis_id if diagnosis else None,
             )
             storage.create_flag(flag)
@@ -567,7 +572,7 @@ def render_flag_interface(trace: Trace, diagnosis, storage: Storage, doc_text: s
 
         col_a, col_b = st.columns(2)
         with col_a:
-            if st.button("✅ Confirm Diagnosis", type="secondary", use_container_width=True):
+            if st.button("✅ Confirm Diagnosis", type="secondary", width="stretch"):
                 # A flag row is what the eval sweep keys on; without it the
                 # confirm was a silent no-op that still reported success.
                 ensure_flag_for(trace, diagnosis)
@@ -592,7 +597,7 @@ def render_flag_interface(trace: Trace, diagnosis, storage: Storage, doc_text: s
                 st.rerun()
 
         with col_b:
-            if st.button("✏️ Override Diagnosis", use_container_width=True):
+            if st.button("✏️ Override Diagnosis", width="stretch"):
                 st.session_state[f"override_{trace.trace_id}"] = True
                 st.rerun()
 
@@ -644,6 +649,9 @@ def render_flag_interface(trace: Trace, diagnosis, storage: Storage, doc_text: s
 
 
 def main() -> None:
+    if get_settings().auth_enabled:
+        st.error("Use the authenticated web explorer to access this deployment.")
+        st.stop()
     st.title("🔍 Failure Forensics - Trace Explorer")
 
     storage = get_storage()
@@ -653,7 +661,7 @@ def main() -> None:
     with st.sidebar:
         st.header("🎛️ Controls")
 
-        if st.button("🔄 Refresh Traces", use_container_width=True):
+        if st.button("🔄 Refresh Traces", width="stretch"):
             st.cache_data.clear()
             st.rerun()
 
@@ -663,19 +671,13 @@ def main() -> None:
         status_filter = st.selectbox("Trace Status", ["All", "success", "failure", "degraded"])
         category_filter = st.selectbox(
             "Failure Category",
-            ["All"]
-            + [
-                c.value
-                for c in __import__(
-                    "forensics.models", fromlist=["FailureCategory"]
-                ).FailureCategory
-            ],
+            ["All"] + [category.value for category in FailureCategory],
             format_func=lambda x: "All" if x == "All" else get_category_display(x),
         )
 
         st.divider()
         st.caption("Quick Actions")
-        if st.button("📊 Run Demo", use_container_width=True):
+        if st.button("📊 Run Demo", width="stretch"):
             import subprocess
 
             result = subprocess.run(
@@ -706,7 +708,6 @@ def main() -> None:
         # category other than "All" was selected, so join via storage.
         # Reuse the cached Storage: constructing one here re-ran the schema DDL
         # and migrations on every rerender with a category filter selected.
-        storage = get_storage()
         matching: list[Trace] = []
         for t in traces:
             diag = storage.get_diagnosis_for_trace(t.trace_id)
@@ -740,7 +741,7 @@ def main() -> None:
     # Clickable trace selection
     trace_df = st.dataframe(
         trace_data,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         on_select="rerun",
         selection_mode="single-row",
@@ -750,7 +751,7 @@ def main() -> None:
     selected_idx = trace_df.selection.rows[0] if trace_df.selection.rows else 0
     selected_trace = traces[selected_idx] if selected_idx < len(traces) else traces[0]
 
-    doc_text = load_doc_text(selected_trace.document_id)
+    doc_text = resolve_document_text(selected_trace)
     # Fetch the persisted diagnosis instead of rebuilding one on every render:
     # a fresh `analyze_trace` result has a diagnosis_id that exists only in
     # memory, so Confirm/Override would run an UPDATE against 0 rows. If no
@@ -758,12 +759,18 @@ def main() -> None:
     # label) and persist it so the human-review buttons can act on it.
     diagnosis = storage.get_diagnosis_for_trace(selected_trace.trace_id)
     if diagnosis is None:
+        if get_settings().pii_redaction_enabled:
+            st.info(
+                "This redacted trace has no saved diagnosis. Use the web explorer to review it."
+            )
+            return
         expected_type = None
         for doc_info in labels.get("documents", []):
             if doc_info.get("doc_id") == selected_trace.document_id:
                 expected_type = doc_info.get("doc_type")
                 break
         diagnosis = analyze_trace(selected_trace, doc_text, expected_type)
+        diagnosis.tenant_id = selected_trace.tenant_id
         storage.create_diagnosis(diagnosis)
 
     # ─── Pipeline Graph ───────────────────────────────────────────────────────
@@ -771,7 +778,7 @@ def main() -> None:
     st.subheader("🔗 Pipeline Flow")
 
     graph_fig = build_pipeline_graph(selected_trace)
-    st.plotly_chart(graph_fig, use_container_width=True, config={"displayModeBar": False})
+    st.plotly_chart(graph_fig, width="stretch", config={"displayModeBar": False})
 
     # ─── Diagnosis Summary ────────────────────────────────────────────────────
     col1, col2, col3, col4 = st.columns(4)
@@ -801,7 +808,6 @@ def main() -> None:
     render_diff_view(selected_trace, doc_text, labels)
 
     # ─── Flag & Diagnosis Interface ──────────────────────────────────────────
-    storage = get_storage()
     render_flag_interface(selected_trace, diagnosis, storage, doc_text)
 
 

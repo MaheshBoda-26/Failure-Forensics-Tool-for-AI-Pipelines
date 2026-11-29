@@ -12,7 +12,7 @@ dependencies = [
     "opentelemetry-api>=1.27",
     "opentelemetry-sdk>=1.27",
     "typer>=0.27",
-    "streamlit>=1.38",
+    "streamlit>=1.67",
     "plotly>=5.20",
     # Required, not optional: `forensics.auth` is imported by `forensics.api`
     # and `forensics.cli`, so the package cannot be imported without it.
