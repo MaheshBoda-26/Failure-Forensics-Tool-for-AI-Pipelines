@@ -28,10 +28,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-          # optional extras we exercise in CI
-          pip install -e ".[postgres,otel]"
+          python -m venv .venv
+          .venv/bin/python -m pip install -e ".[dev,postgres,otel]"
 
       - name: Run make check
         run: make check
@@ -65,8 +63,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,postgres]"
+          python -m venv .venv
+          .venv/bin/python -m pip install -e ".[dev,postgres]"
 
       - name: Wait for Postgres
         run: |
@@ -105,7 +103,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     env:
-      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      FORENSICS_LIVE_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
       # Bounded spend so a weekly smoke cannot drain quota: one document at a few
       # cents per run, and a global ceiling well under a dollar per week.
       SPEND_CAP_PER_RUN_USD: "0.05"
@@ -127,10 +125,7 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Run live smoke test
-        run: |
-          pytest -m live -v --tb=short \
-            -k "contract_001 or invoice_001" \
-            || pytest -m live -v --tb=short -k "invoice_001"
+        run: python -m pytest tests/test_live.py -m live -v --tb=short
 
       - name: Upload live trace artifact
         if: always()
