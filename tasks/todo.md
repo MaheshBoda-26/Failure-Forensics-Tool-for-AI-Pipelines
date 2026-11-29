@@ -67,3 +67,15 @@
 - Ruff, strict mypy, and 616 non-live Python tests passed. The PostgreSQL suite passed all 19 tests on four consecutive runs against PostgreSQL 15.
 - All 21 frontend tests and the production build passed. The integrated local smoke test confirmed a diagnosis and successfully replayed its eval case.
 - Dependency audits reported zero known advisories in the updated Python and frontend locks. The live CI trace and pricing paths were exercised with a mocked NVIDIA transport.
+
+## Demo navigation
+
+- [x] Audit the preview with Unslop and define a trace-first demo flow.
+- [x] Show navigation at every width and simplify the overview and runner.
+- [x] Verify the built preview, sample selection, and trace navigation.
+
+### Demo review
+
+- The frontend production build and all 21 frontend tests passed.
+- In the local preview, the recorded failure opened at the classification evidence, and its execution graph was reachable from Traces.
+- An isolated offline run of the prefilled invoice opened its new four-stage trace automatically. The 15-document batch is available in Analytics.
