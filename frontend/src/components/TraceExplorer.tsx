@@ -180,6 +180,7 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
         <div className="explorer__detail">
           {selectedTrace ? (
             <TraceDetailView
+              key={selectedTrace.trace_id}
               trace={selectedTrace}
               diagnosis={diagnosis}
               onRefreshTrace={onRefreshTrace}

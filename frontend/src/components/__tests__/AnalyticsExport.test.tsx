@@ -40,6 +40,15 @@ describe("serializeAnalyticsCsv", () => {
     expect(csv).toContain("test/pipeline-model,0.67,140,0.42,1.25,1000");
   });
 
+  it("quotes CSV punctuation and preserves text labels in spreadsheets", () => {
+    const csv = serializeAnalyticsCsv({
+      ...analytics,
+      cost_by_model: { 'model,"beta"': 1, "+priority": 2 },
+    });
+    expect(csv).toContain('"model,""beta""",1');
+    expect(csv).toContain("'+priority,2");
+  });
+
   it("ends with a trailing newline", () => {
     const csv = serializeAnalyticsCsv(analytics);
     expect(csv.endsWith("\n")).toBe(true);

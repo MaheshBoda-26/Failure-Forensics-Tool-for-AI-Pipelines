@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "./api/client";
+import { api, API_KEY_STORAGE } from "./api/client";
 import type {
   AnalyticsSnapshot,
   Diagnosis,
@@ -32,6 +32,19 @@ function tabFromHash(): NavTab {
 }
 
 export const App: React.FC = () => {
+  const [session, setSession] = useState(0);
+  useEffect(() => {
+    const changed = (event: StorageEvent) => {
+      if (event.key === null || event.key === API_KEY_STORAGE) setSession(value => value + 1);
+    };
+    window.addEventListener("storage", changed);
+    return () => window.removeEventListener("storage", changed);
+  }, []);
+  return <Workspace key={session} onApiKeyChange={async () => setSession(value => value + 1)} />;
+};
+
+const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKeyChange }) => {
+  const refreshSequence = useRef(0);
   const [activeTab, setActiveTabState] = useState<NavTab>(() => tabFromHash());
   const [traces, setTraces] = useState<Trace[]>([]);
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
@@ -55,6 +68,7 @@ export const App: React.FC = () => {
   }, [selectedTraceId]);
 
   const loadData = useCallback(async () => {
+    const sequence = ++refreshSequence.current;
     setIsRefreshing(true);
     try {
       const [traceResult, analyticsResult, evalResult, runtimeResult] = await Promise.allSettled([
@@ -64,14 +78,14 @@ export const App: React.FC = () => {
         api.getRuntimeStatus(),
       ]);
 
-      let nextSelected = selectedIdRef.current;
+      if (sequence !== refreshSequence.current) return;
+      const nextSelected = selectedIdRef.current;
 
       if (traceResult.status === "fulfilled") {
         const list = traceResult.value;
         setTraces(list);
         setBackendOnline(true);
         if (list.length === 0) {
-          nextSelected = null;
           setSelectedTraceId(null);
         } else {
           const withSpans = list.filter((trace) => (trace.spans?.length ?? 0) > 0);
@@ -80,8 +94,7 @@ export const App: React.FC = () => {
             withSpans[0] ??
             list[0];
           if (!nextSelected || !list.some((trace) => trace.trace_id === nextSelected)) {
-            nextSelected = preferred.trace_id;
-            setSelectedTraceId(nextSelected);
+            setSelectedTraceId(preferred.trace_id);
           }
         }
         setLastUpdated(new Date());
@@ -100,20 +113,10 @@ export const App: React.FC = () => {
       if (runtimeResult.status === "fulfilled") {
         setRuntime(runtimeResult.value);
       }
-
-      if (nextSelected) {
-        try {
-          setCurrentDiagnosis(await api.getDiagnosis(nextSelected));
-        } catch {
-          setCurrentDiagnosis(null);
-        }
-      } else {
-        setCurrentDiagnosis(null);
-      }
     } catch {
       setBackendOnline(false);
     } finally {
-      setIsRefreshing(false);
+      if (sequence === refreshSequence.current) setIsRefreshing(false);
     }
   }, []);
 
@@ -139,6 +142,7 @@ export const App: React.FC = () => {
         setActiveTabState("home");
       }
     };
+    onHash();
     window.addEventListener("hashchange", onHash);
     if (!window.location.hash) {
       window.history.replaceState(null, "", HASHES.home);
@@ -163,7 +167,7 @@ export const App: React.FC = () => {
     return () => {
       alive = false;
     };
-  }, [selectedTraceId]);
+  }, [selectedTraceId, traces]);
 
   const setActiveTab = (tab: NavTab) => {
     setActiveTabState(tab);
@@ -173,9 +177,11 @@ export const App: React.FC = () => {
   };
 
   const selectedTrace = useMemo(
-    () => traces.find((trace) => trace.trace_id === selectedTraceId) ?? traces[0] ?? null,
+    () => traces.find((trace) => trace.trace_id === selectedTraceId) ?? null,
     [traces, selectedTraceId],
   );
+
+  const selectedDiagnosis = currentDiagnosis?.trace_id === selectedTraceId ? currentDiagnosis : null;
 
   const selectTrace = (traceId: string) => {
     selectedIdRef.current = traceId;
@@ -213,18 +219,17 @@ export const App: React.FC = () => {
       if (!resolvedTraceId && res.status === "queued" && res.job_id) {
         for (let attempt = 0; attempt < 20; attempt += 1) {
           await new Promise((resolve) => window.setTimeout(resolve, 500));
-          try {
-            const job = await api.getJob(res.job_id);
-            if (job.status === "completed") {
-              resolvedTraceId = job.result?.trace_id ?? null;
-              break;
-            }
-            if (job.status === "failed" || job.status === "dead") {
-              break;
-            }
-          } catch {
+          const job = await api.getJob(res.job_id);
+          if (job.status === "failed" || job.status === "dead") {
+            throw new Error(job.error || `Job ${res.job_id} ${job.status}.`);
+          }
+          if (job.status === "completed") {
+            resolvedTraceId = job.result?.trace_id ?? null;
             break;
           }
+        }
+        if (!resolvedTraceId) {
+          alert(`Job ${res.job_id} was submitted. Refresh the trace list to check for the result.`);
         }
       }
       if (resolvedTraceId) {
@@ -310,7 +315,7 @@ export const App: React.FC = () => {
         isRunningDemo={isRunningDemo}
         onRunDocument={handleRunDocument}
         isRunningDocument={isRunningDocument}
-        onApiKeyChange={loadData}
+        onApiKeyChange={onApiKeyChange}
         lastUpdated={lastUpdated}
       />
 
@@ -337,7 +342,7 @@ export const App: React.FC = () => {
               selectedTrace={selectedTrace}
               selectedTraceId={selectedTraceId}
               onSelect={selectTrace}
-              diagnosis={currentDiagnosis}
+              diagnosis={selectedDiagnosis}
               onRefreshTrace={loadData}
               isLoading={isRefreshing}
               onRunDemo={handleRunDemo}
@@ -349,7 +354,7 @@ export const App: React.FC = () => {
           {activeTab === "dag" ? (
             <GraphPage
               trace={selectedTrace}
-              diagnosis={currentDiagnosis}
+              diagnosis={selectedDiagnosis}
               onOpenExplorer={() => setActiveTab("explorer")}
             />
           ) : null}

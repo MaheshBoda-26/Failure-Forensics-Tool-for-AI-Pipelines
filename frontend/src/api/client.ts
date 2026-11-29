@@ -17,7 +17,7 @@ import {
 const API_BASE = "";
 
 // localStorage key *name*, not a credential.
-const API_KEY_STORAGE = "forensics-api-key"; // pragma: allowlist secret
+export const API_KEY_STORAGE = "forensics-api-key"; // pragma: allowlist secret
 
 function getApiKey(): string | null {
   return localStorage.getItem(API_KEY_STORAGE);

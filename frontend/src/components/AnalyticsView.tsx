@@ -40,67 +40,41 @@ function titleCase(value: string): string {
 
 export function serializeAnalyticsCsv(analytics: AnalyticsSnapshot): string {
   const rows: string[] = [];
-  const push = (section: string, headers: string[], cells: Array<{ a: string; b: string }>) => {
-    rows.push(section);
-    rows.push(headers.join(","));
-    for (const cell of cells) {
-      rows.push(`${cell.a},${cell.b}`);
-    }
+  const csvCell = (value: string | number): string => {
+    if (typeof value === "number") return String(value);
+    const safe = /^\s*[=+@-]|^[\t\r\n]/.test(value) ? "'" + value : value;
+    return /[",\r\n]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe;
+  };
+  const section = (name: string, headers: string[], data: (string | number)[][]) => {
+    rows.push(name, headers.map(csvCell).join(","));
+    for (const row of data) rows.push(row.map(csvCell).join(","));
     rows.push("");
   };
 
-  push("Overview", ["Metric", "Value"], [
-    { a: "Total traces", b: String(analytics.total_traces) },
-    { a: "Failure rate", b: String(analytics.failure_rate) },
-    { a: "Total cost (USD)", b: String(analytics.total_cost_usd) },
-    { a: "Avg latency (ms)", b: String(analytics.avg_latency_ms) },
+  section("Overview", ["Metric", "Value"], [
+    ["Total traces", analytics.total_traces],
+    ["Failure rate", analytics.failure_rate],
+    ["Total cost (USD)", analytics.total_cost_usd],
+    ["Avg latency (ms)", analytics.avg_latency_ms],
   ]);
-
-  push(
-    "Failures by category",
-    ["Category", "Count"],
-    Object.entries(analytics.failures_by_category).map(([key, value]) => ({ a: key, b: String(value) })),
-  );
-  push(
-    "Failures by step",
-    ["Step", "Count"],
-    Object.entries(analytics.failures_by_step).map(([key, value]) => ({ a: key, b: String(value) })),
-  );
-  push(
-    "Cost by model",
-    ["Model", "Cost (USD)"],
-    Object.entries(analytics.cost_by_model).map(([key, value]) => ({ a: key, b: String(value) })),
-  );
-  push(
-    "Tokens by model",
-    ["Model", "Tokens"],
-    Object.entries(analytics.tokens_by_model).map(([key, value]) => ({ a: key, b: String(value) })),
-  );
-  push(
-    "Latency by step",
-    ["Step", "Latency (ms)"],
-    Object.entries(analytics.latency_by_step).map(([key, value]) => ({ a: key, b: String(value) })),
-  );
-  push(
+  section("Failures by category", ["Category", "Count"], Object.entries(analytics.failures_by_category));
+  section("Failures by step", ["Step", "Count"], Object.entries(analytics.failures_by_step));
+  section("Cost by model", ["Model", "Cost (USD)"], Object.entries(analytics.cost_by_model));
+  section("Tokens by model", ["Model", "Tokens"], Object.entries(analytics.tokens_by_model));
+  section("Latency by step", ["Step", "Latency (ms)"], Object.entries(analytics.latency_by_step));
+  section(
     "Model performance",
-    ["Model", "Span pass rate, Avg latency (ms), Avg cost (USD), Total cost (USD), Tokens"],
-    Object.entries(analytics.model_performance).map(([key, p]) => ({
-      a: key,
-      b: `${p.span_pass_rate},${p.avg_latency_ms},${p.avg_cost_usd},${String(
-        analytics.cost_by_model[key] ?? 0,
-      )},${String(analytics.tokens_by_model[key] ?? 0)}`,
-    })),
+    ["Model", "Span pass rate", "Avg latency (ms)", "Avg cost (USD)", "Total cost (USD)", "Tokens"],
+    Object.entries(analytics.model_performance).map(([model, performance]) => [
+      model, performance.span_pass_rate, performance.avg_latency_ms, performance.avg_cost_usd,
+      analytics.cost_by_model[model] ?? 0, analytics.tokens_by_model[model] ?? 0,
+    ]),
   );
-  push(
-    "Failure correlation",
-    ["Step,Category", "Count"],
-    analytics.failure_correlation.map((item) => ({ a: `${item.step},${item.category}`, b: String(item.count) })),
+  section(
+    "Failure correlation", ["Step", "Category", "Count"],
+    analytics.failure_correlation.map(item => [item.step, item.category, item.count]),
   );
-  push(
-    "Cost trend",
-    ["Date", "Cost (USD)"],
-    analytics.cost_trend.map((point) => ({ a: point.timestamp, b: String(point.cost_usd) })),
-  );
+  section("Cost trend", ["Date", "Cost (USD)"], analytics.cost_trend.map(point => [point.timestamp, point.cost_usd]));
 
   return rows.join("\n");
 }
