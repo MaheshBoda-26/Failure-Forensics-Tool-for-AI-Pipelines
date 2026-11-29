@@ -1,7 +1,6 @@
 import React from "react";
 import type { Diagnosis, Trace } from "../api/types";
 import {
-  STEP_BLURB,
   STEP_LABEL,
   STEP_ORDER,
   findSpan,
@@ -37,7 +36,7 @@ export const TraceSpine: React.FC<TraceSpineProps> = ({
 
   return (
     <div className="spine">
-      <p className="spine__label">Execution</p>
+      <p className="spine__label">Stages</p>
       <div className="spine__steps">
         {steps.map((step, index) => {
           const span = findSpan(trace, step);
@@ -52,12 +51,12 @@ export const TraceSpine: React.FC<TraceSpineProps> = ({
           const state = isFail
             ? "Root cause"
             : isTainted
-              ? "Downstream tainted"
+              ? "Affected downstream"
               : checks.length > 0
-                ? `${passed}/${checks.length} checks passed`
+                ? `${passed}/${checks.length} checks`
                 : span
                   ? "Passed"
-                  : "No span recorded";
+                  : "No data";
 
           return (
             <button
@@ -76,7 +75,6 @@ export const TraceSpine: React.FC<TraceSpineProps> = ({
                   </span>
                   <span className="spine-step__ms">{span ? formatMs(span.latency_ms) : "—"}</span>
                 </span>
-                <span className="spine-step__desc">{STEP_BLURB[step] ?? "Pipeline stage"}</span>
                 <span className="spine-step__status">{state}</span>
               </span>
             </button>

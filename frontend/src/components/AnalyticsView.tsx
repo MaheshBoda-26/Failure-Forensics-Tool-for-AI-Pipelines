@@ -23,6 +23,10 @@ interface AnalyticsViewProps {
   analytics: AnalyticsSnapshot | null;
   evalRuns: EvalRun[];
   onRefreshAnalytics: () => Promise<void>;
+  onRunBatch?: () => Promise<void>;
+  runBusy?: boolean;
+  isRunningBatch?: boolean;
+  pricesConfigured?: boolean;
 }
 
 const CATEGORIES = [
@@ -83,6 +87,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   analytics,
   evalRuns,
   onRefreshAnalytics,
+  onRunBatch,
+  runBusy,
+  isRunningBatch,
+  pricesConfigured,
 }) => {
   const [isRunningEval, setIsRunningEval] = useState(false);
   const [evalNotice, setEvalNotice] = useState<string | null>(null);
@@ -235,9 +243,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       <div className="page-head">
         <div>
           <h1 className="page-title">Analytics</h1>
-          <p className="page-sub">Failure isolation, regressions and spend.</p>
+          {pricesConfigured === false && <p className="page-sub">Model prices missing.</p>}
         </div>
         <div className="page-actions">
+          {onRunBatch && (
+            <button className="btn" onClick={onRunBatch} disabled={runBusy}>
+              {isRunningBatch ? "Running batch…" : "Run 15 sample documents"}
+            </button>
+          )}
           {evalNotice ? (
             <span className="notice" role="status">
               {evalNotice}
@@ -306,7 +319,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       <section className="section">
         <SectionHead
           title="Where failures start"
-          hint="Root-cause stage across classified failures."
         />
         <div className="panel">
           <div className="panel__body">
@@ -341,7 +353,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       <section className="section">
         <SectionHead
           title="Failure correlation"
-          hint="Step and category co-occurrence. Darker means more failures."
         />
         <div className="panel">
           <div className="panel__body matrix-wrap">
@@ -477,7 +488,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       <section className="section">
         <SectionHead
           title="Eval regressions"
-          hint="Golden suite results for the latest run."
         />
         <div className="panel">
           {evalResults.length === 0 ? (

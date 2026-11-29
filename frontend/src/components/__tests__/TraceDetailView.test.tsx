@@ -66,8 +66,7 @@ describe("TraceDetailView empty state", () => {
       />,
     );
 
-    screen.getByText(/This trace has no spans/);
-    screen.getByText(/trace_empty_001/);
+    screen.getByText("This trace has no recorded stages.");
     expect(screen.getByRole("button", { name: /Back to traces/ })).toBeDefined();
   });
 

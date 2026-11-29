@@ -19,7 +19,6 @@ import {
   humanize,
   relativeTime,
   shortId,
-  stepIndex,
   stepLabel,
   totalTokens,
 } from "../lib/trace";
@@ -120,10 +119,6 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
   const passedChecks = allChecks.filter((item) => item.passed).length;
 
   const currentSpan = findSpan(trace, selectedStep);
-  const currentScore = diagnosis?.step_scores?.find(
-    (score) => score.step_name.toLowerCase() === selectedStep,
-  );
-  const currentChecks = currentScore ? Object.keys(currentScore.deterministic_checks).length : 0;
   const isFailingStep =
     currentSpan?.status === "failure" ||
     (effectiveRootStep ?? "").toLowerCase() === selectedStep;
@@ -133,16 +128,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
       ? effectiveRootStep
       : null;
   const hasRootCause = !!rootStep;
-  const rootStage = stepIndex(rootStep);
   const category = diagnosis?.override_category || diagnosis?.category;
-  const analyzer = diagnosis
-    ? diagnosis.analyzer_fallback
-      ? "Judge fallback"
-      : diagnosis.judge_analysis
-        ? "Deterministic and judge"
-        : "Deterministic"
-    : "Not run";
-
   const statusTone = hasRootCause
     ? "fail"
     : diagnosis
@@ -301,10 +287,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
               </button>
             }
           >
-            <p>This trace has no spans (fixture row).</p>
-            <p className="faint">
-              Trace <code>{trace.trace_id}</code> · document <code>{trace.document_id}</code>
-            </p>
+            This trace has no recorded stages.
           </Empty>
         ) : (
           <>
@@ -320,7 +303,6 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
             <div className="panel__head">
               <div>
                 <h2 className="panel__title">Diagnosis</h2>
-                <p className="panel__hint">{diagnosis ? analyzer : "Not run"}</p>
               </div>
               {diagnosis ? (
                 <StatusPill
@@ -355,14 +337,6 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                       <dt>Confidence</dt>
                       <dd>{formatPct(diagnosis.confidence, 1)}</dd>
                     </div>
-                    <div>
-                      <dt>Stage</dt>
-                      <dd>{rootStage >= 0 ? `${rootStage + 1} of 4` : "—"}</dd>
-                    </div>
-                    <div>
-                      <dt>Analyzer</dt>
-                      <dd>{diagnosis.analyzer_version || "deterministic"}</dd>
-                    </div>
                   </dl>
                 </div>
 
@@ -375,7 +349,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                 {diagnosis.evidence_chain?.length ? (
                   <div className={`evidence${hasRootCause ? " is-fail" : ""}`}>
                     <p className="evidence__label">
-                      {hasRootCause ? "Evidence from the failing stage" : "Evidence"}
+                      Evidence
                     </p>
                     {diagnosis.evidence_chain.map((item, index) => (
                       <p className="evidence__item" key={`${item}-${index}`}>
@@ -386,8 +360,8 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                 ) : null}
 
                 {diagnosis.step_scores?.length ? (
-                  <div className="scores">
-                    <p className="scores__label">Per-stage checks</p>
+                  <details className="scores">
+                    <summary>Stage checks</summary>
                     <div className="table-wrap">
                       <table className="table table--scores">
                         <thead>
@@ -430,7 +404,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                         </tbody>
                       </table>
                     </div>
-                  </div>
+                  </details>
                 ) : null}
 
                 <div className="panel__actions">
@@ -529,19 +503,8 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
             )}
           </section>
 
-          <section className="panel">
-            <div className="panel__head">
-              <div>
-                <h2 className="panel__title">Stage payload</h2>
-                <p className="panel__hint">
-                  {stepLabel(selectedStep)}
-                  {currentSpan?.model_id ? `, ${currentSpan.model_id}` : ""}
-                </p>
-              </div>
-              <span className="faint num" style={{ fontSize: 12 }}>
-                {currentChecks} checks
-              </span>
-            </div>
+          <details className="panel payload-disclosure">
+            <summary>Stage payload · {stepLabel(selectedStep)}</summary>
 
             <div className="panel__body">
               {currentSpan ? (
@@ -572,7 +535,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                 <Empty>No payload recorded for this stage.</Empty>
               )}
             </div>
-          </section>
+          </details>
         </div>
       </>
     )}

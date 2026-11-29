@@ -13,7 +13,6 @@ import { GraphPage } from "./components/GraphPage";
 import { Header, NavTab } from "./components/Header";
 import { Overview } from "./components/Overview";
 import { TraceExplorer } from "./components/TraceExplorer";
-import { X } from "lucide-react";
 import { isFailedTrace } from "./lib/trace";
 
 const HASHES: Record<NavTab, string> = {
@@ -58,10 +57,11 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
   const [isRunningDocument, setIsRunningDocument] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
-  const [openSignal, setOpenSignal] = useState(0);
-  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
-  const keyBufferRef = useRef<string>("");
-  const keyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [traceDetailOpen, setTraceDetailOpen] = useState(false);
+  const [runRequest, setRunRequest] = useState(0);
+  const [runNotice, setRunNotice] = useState<{ message: string; error?: boolean } | null>(null);
+  const runBusy = isRunningDemo || isRunningDocument;
+  const openRunner = () => setRunRequest((value) => value + 1);
 
   useEffect(() => {
     selectedIdRef.current = selectedTraceId;
@@ -127,12 +127,12 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
   useEffect(() => {
     const onHash = () => {
       const [segment, id] = window.location.hash.replace(/^#\/?/, "").split("/");
+      setTraceDetailOpen(segment === "traces" && !!id);
       if (segment === "traces") {
         setActiveTabState("explorer");
         if (id) {
           selectedIdRef.current = id;
           setSelectedTraceId(id);
-          setOpenSignal((value) => value + 1);
         }
       } else if (segment === "graph") {
         setActiveTabState("dag");
@@ -171,6 +171,7 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
 
   const setActiveTab = (tab: NavTab) => {
     setActiveTabState(tab);
+    setTraceDetailOpen(false);
     if (window.location.hash !== HASHES[tab]) {
       window.location.hash = HASHES[tab];
     }
@@ -186,26 +187,27 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
   const selectTrace = (traceId: string) => {
     selectedIdRef.current = traceId;
     setSelectedTraceId(traceId);
+    setTraceDetailOpen(true);
     const next = `#/traces/${traceId}`;
     if (window.location.hash !== next) {
-      window.history.replaceState(null, "", next);
+      window.location.hash = next;
     }
   };
 
   const handleInspect = (traceId: string) => {
-    setOpenSignal((value) => value + 1);
     setActiveTabState("explorer");
     selectTrace(traceId);
   };
 
   const handleRunDemo = async () => {
     try {
+      setRunNotice(null);
       setIsRunningDemo(true);
       await api.runDemoPipeline();
       await loadData();
       setActiveTab("explorer");
     } catch (err: unknown) {
-      alert(`Demo run error: ${(err as Error).message}`);
+      setRunNotice({ message: `Batch failed. ${(err as Error).message}`, error: true });
     } finally {
       setIsRunningDemo(false);
     }
@@ -213,6 +215,7 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
 
   const handleRunDocument = async (payload: PipelineRunRequest) => {
     try {
+      setRunNotice(null);
       setIsRunningDocument(true);
       const res = await api.runPipeline(payload);
       let resolvedTraceId = res.trace_id ?? null;
@@ -229,7 +232,7 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
           }
         }
         if (!resolvedTraceId) {
-          alert(`Job ${res.job_id} was submitted. Refresh the trace list to check for the result.`);
+          setRunNotice({ message: "Document queued. Refresh Traces to check for the result." });
         }
       }
       if (resolvedTraceId) {
@@ -247,63 +250,6 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
     }
   };
 
-  // Keyboard shortcuts:
-  //   g o  → overview,  g t  → traces,  g a  → analytics
-  //   /    → (no search component yet; opens help)
-  //   ?    → help dialog
-  //   Escape → close help dialog
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      // Only handle shortcuts when not typing into an input.
-      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
-        return;
-      }
-
-      if (event.key === "Escape") {
-        setShortcutHelpOpen(false);
-        return;
-      }
-
-      if (event.key === "?") {
-        event.preventDefault();
-        setShortcutHelpOpen(true);
-        return;
-      }
-
-      if (event.key === "/") {
-        event.preventDefault();
-        setShortcutHelpOpen(true);
-        return;
-      }
-
-      if (event.key === "g") {
-        keyBufferRef.current = "g";
-        keyTimerRef.current = window.setTimeout(() => {
-          keyBufferRef.current = "";
-        }, 800);
-        return;
-      }
-
-      if (keyBufferRef.current === "g") {
-        window.clearTimeout(keyTimerRef.current ?? undefined);
-        keyBufferRef.current = "";
-        if (event.key === "o") {
-          event.preventDefault();
-          setActiveTab("home");
-        } else if (event.key === "t") {
-          event.preventDefault();
-          setActiveTab("explorer");
-        } else if (event.key === "a") {
-          event.preventDefault();
-          setActiveTab("analytics");
-        }
-      }
-    };
-
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [setActiveTab]);
-
   return (
     <div className="app">
       <Header
@@ -311,28 +257,31 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
         onTabChange={setActiveTab}
         backendOnline={backendOnline}
         runtime={runtime}
-        onRunDemo={handleRunDemo}
-        isRunningDemo={isRunningDemo}
+        onRunRequest={openRunner}
+        runRequest={runRequest}
+        runBusy={runBusy}
         onRunDocument={handleRunDocument}
         isRunningDocument={isRunningDocument}
         onApiKeyChange={onApiKeyChange}
-        lastUpdated={lastUpdated}
       />
 
       <main className="main">
         <div className="sheet">
+          {runNotice && (
+            <div className="run-notice notice" role={runNotice.error ? "alert" : "status"}>
+              {runNotice.message}
+              <button className="btn btn--sm" onClick={() => setRunNotice(null)}>Dismiss</button>
+            </div>
+          )}
           {activeTab === "home" ? (
             <Overview
               traces={traces}
-              analytics={analytics}
-              evalRuns={evalRuns}
               onInspect={handleInspect}
               onOpenExplorer={() => setActiveTab("explorer")}
-              onRunDemo={handleRunDemo}
-              isRunningDemo={isRunningDemo}
-              isRefreshing={isRefreshing}
+              onRunDocument={openRunner}
+              runBusy={runBusy}
+              isLoading={isRefreshing}
               lastUpdated={lastUpdated}
-              onRefresh={loadData}
             />
           ) : null}
 
@@ -345,9 +294,11 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
               diagnosis={selectedDiagnosis}
               onRefreshTrace={loadData}
               isLoading={isRefreshing}
-              onRunDemo={handleRunDemo}
-              isRunningDemo={isRunningDemo}
-              openSignal={openSignal}
+              onRunDocument={openRunner}
+              runBusy={runBusy}
+              detailOpen={traceDetailOpen}
+              onBack={() => setActiveTab("explorer")}
+              onOpenGraph={() => setActiveTab("dag")}
             />
           ) : null}
 
@@ -355,7 +306,7 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
             <GraphPage
               trace={selectedTrace}
               diagnosis={selectedDiagnosis}
-              onOpenExplorer={() => setActiveTab("explorer")}
+              onOpenExplorer={() => selectedTrace ? handleInspect(selectedTrace.trace_id) : setActiveTab("explorer")}
             />
           ) : null}
 
@@ -364,70 +315,14 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
               analytics={analytics}
               evalRuns={evalRuns}
               onRefreshAnalytics={loadData}
+              onRunBatch={handleRunDemo}
+              runBusy={runBusy}
+              isRunningBatch={isRunningDemo}
+              pricesConfigured={runtime?.prices_configured}
             />
           ) : null}
         </div>
       </main>
-
-      {shortcutHelpOpen ? (
-        <div
-          className="menu-sheet"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Keyboard shortcuts"
-          onClick={() => setShortcutHelpOpen(false)}
-        >
-          <div className="menu-sheet__head">
-            <h2 className="panel__title">Keyboard shortcuts</h2>
-            <button
-              className="icon-btn"
-              onClick={() => setShortcutHelpOpen(false)}
-              aria-label="Close help"
-            >
-              <X size={18} />
-            </button>
-          </div>
-          <div className="menu-sheet__foot">
-            <table className="table table--scores">
-              <thead>
-                <tr>
-                  <th scope="col">Key</th>
-                  <th scope="col">Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><code>g o</code></td>
-                  <td>Go to overview</td>
-                </tr>
-                <tr>
-                  <td><code>g t</code></td>
-                  <td>Go to traces</td>
-                </tr>
-                <tr>
-                  <td><code>g a</code></td>
-                  <td>Go to analytics</td>
-                </tr>
-                <tr>
-                  <td><code>/</code></td>
-                  <td>Open help (search not yet implemented)</td>
-                </tr>
-                <tr>
-                  <td><code>?</code></td>
-                  <td>Open help dialog</td>
-                </tr>
-                <tr>
-                  <td><code>Escape</code></td>
-                  <td>Close dialogs / help</td>
-                </tr>
-              </tbody>
-            </table>
-            <p className="faint" style={{ marginTop: 12 }}>
-              Shortcuts work app-wide when not typing into an input.
-            </p>
-          </div>
-        </div>
-      ) : null}
 
     </div>
   );

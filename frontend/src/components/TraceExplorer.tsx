@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { RefreshCw, Search } from "lucide-react";
+import React, { useMemo, useState } from "react";
+import { GitBranch, RefreshCw, Search } from "lucide-react";
 import type { Diagnosis, Trace } from "../api/types";
 import { formatMs, isFailedTrace, relativeTime, shortId } from "../lib/trace";
 import { TraceDetailView } from "./TraceDetailView";
@@ -13,10 +13,11 @@ interface TraceExplorerProps {
   diagnosis: Diagnosis | null;
   onRefreshTrace: () => Promise<void>;
   isLoading: boolean;
-  onRunDemo: () => Promise<void>;
-  isRunningDemo: boolean;
-  /** Incremented when another screen asks to open a specific trace. */
-  openSignal: number;
+  onRunDocument: () => void;
+  runBusy: boolean;
+  detailOpen: boolean;
+  onBack: () => void;
+  onOpenGraph: () => void;
 }
 
 type StatusFilter = "all" | "failure" | "success";
@@ -29,17 +30,14 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
   diagnosis,
   onRefreshTrace,
   isLoading,
-  onRunDemo,
-  isRunningDemo,
-  openSignal,
+  onRunDocument,
+  runBusy,
+  detailOpen,
+  onBack,
+  onOpenGraph,
 }) => {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<StatusFilter>("all");
-  const [mobileDetail, setMobileDetail] = useState(false);
-
-  useEffect(() => {
-    if (openSignal > 0) setMobileDetail(true);
-  }, [openSignal]);
 
   const counts = useMemo(() => {
     const failures = traces.filter(isFailedTrace).length;
@@ -60,23 +58,18 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
     });
   }, [traces, query, filter]);
 
-  const select = (traceId: string) => {
-    onSelect(traceId);
-    setMobileDetail(true);
-  };
-
   return (
-    <div className={`explorer${mobileDetail ? " is-detail" : ""}`}>
+    <div className={`explorer${detailOpen && selectedTrace ? " is-detail" : ""}`}>
       <div className="explorer__head">
         <div>
           <h1 className="page-title">Traces</h1>
-          <p className="page-sub">
-            {traces.length === 0
-              ? "No traces loaded."
-              : `Showing ${filtered.length} of ${traces.length} traces.`}
-          </p>
         </div>
         <div className="page-actions">
+          {!!selectedTrace?.spans?.length && (
+            <button className="btn btn--sm trace-graph-button" onClick={onOpenGraph}>
+              <GitBranch size={14} /> Execution graph
+            </button>
+          )}
           <button
             className="icon-btn"
             onClick={onRefreshTrace}
@@ -98,7 +91,7 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
                 type="search"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search trace or document"
+                placeholder="Search"
                 aria-label="Search traces"
               />
             </div>
@@ -132,16 +125,16 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
                     traces.length === 0 ? (
                       <button
                         className="btn btn--sm"
-                        onClick={onRunDemo}
-                        disabled={isRunningDemo}
+                        onClick={onRunDocument}
+                        disabled={runBusy}
                       >
-                        {isRunningDemo ? "Running demo" : "Run demo"}
+                        Run document
                       </button>
                     ) : null
                   }
                 >
                   {traces.length === 0
-                    ? "No traces yet. Run the demo to generate them."
+                    ? "No traces yet. Run a document to create one."
                     : "No traces match this filter."}
                 </Empty>
               </div>
@@ -153,7 +146,7 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
                   <button
                     className="trace-row"
                     key={trace.trace_id}
-                    onClick={() => select(trace.trace_id)}
+                    onClick={() => onSelect(trace.trace_id)}
                     aria-current={trace.trace_id === selectedTraceId ? "true" : undefined}
                   >
                     <span className="trace-row__top">
@@ -184,19 +177,11 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
               trace={selectedTrace}
               diagnosis={diagnosis}
               onRefreshTrace={onRefreshTrace}
-              onBack={() => setMobileDetail(false)}
+              onBack={onBack}
             />
           ) : (
             <div className="detail">
-              <Empty
-                action={
-                  <button className="btn btn--sm" onClick={onRunDemo} disabled={isRunningDemo}>
-                    {isRunningDemo ? "Running demo" : "Run demo"}
-                  </button>
-                }
-              >
-                Select a trace to inspect it.
-              </Empty>
+              <Empty>{isLoading ? "Loading traces…" : "Select a trace to inspect it."}</Empty>
             </div>
           )}
         </div>

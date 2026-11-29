@@ -1,20 +1,15 @@
-import React, { useEffect, useId, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import {
-  BarChart2,
   FilePlus2,
-  Gauge,
-  GitBranch,
   KeyRound,
-  Menu,
   Play,
   RefreshCw,
-  Rows3,
   Upload,
   X,
 } from "lucide-react";
 import { clearApiKey, setApiKey } from "../api/client";
 import type { DocumentType, PipelineRunRequest, RuntimeStatus } from "../api/types";
-import { SpineMark, StatusPill } from "./ui";
+import { SpineMark } from "./ui";
 
 export type NavTab = "home" | "explorer" | "dag" | "analytics";
 
@@ -23,20 +18,19 @@ interface HeaderProps {
   onTabChange: (tab: NavTab) => void;
   backendOnline: boolean;
   runtime?: RuntimeStatus | null;
-  onRunDemo: () => Promise<void>;
-  isRunningDemo: boolean;
+  onRunRequest: () => void;
+  runRequest: number;
+  runBusy: boolean;
   onRunDocument: (payload: PipelineRunRequest) => Promise<void>;
   isRunningDocument: boolean;
   /** Re-fetch after the key changes, so a 401 state clears without a reload. */
   onApiKeyChange: () => Promise<void>;
-  lastUpdated: Date | null;
 }
 
-const TABS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ size?: number }> }> = [
-  { id: "home", label: "Overview", icon: Gauge },
-  { id: "explorer", label: "Traces", icon: Rows3 },
-  { id: "dag", label: "Execution graph", icon: GitBranch },
-  { id: "analytics", label: "Analytics", icon: BarChart2 },
+const TABS: Array<{ id: NavTab; label: string }> = [
+  { id: "home", label: "Overview" },
+  { id: "explorer", label: "Traces" },
+  { id: "analytics", label: "Analytics" },
 ];
 
 const SAMPLE_PRESETS: Array<{
@@ -46,28 +40,28 @@ const SAMPLE_PRESETS: Array<{
   doc_text: string;
 }> = [
   {
-    label: "Invoice (clean)",
+    label: "Invoice 02",
     doc_id: "invoice_002",
     expected_type: "invoice",
     doc_text:
       "INVOICE #INV-2026-0412\nDate: 2026-10-15\nVendor: Northwind Cloud Systems LLC\nBill To: Apex Manufacturing Corp\n\nLine Items:\n1. Enterprise Pipeline Audit License — $4,200.00\n2. Dedicated Worker Node Support — $800.00\n\nSubtotal: $5,000.00\nTax (8%): $400.00\nTotal Due: $5,400.00\nPayment Terms: Net 30 days.",
   },
   {
-    label: "Invoice (hallucination fault)",
+    label: "Invoice 01",
     doc_id: "invoice_001",
     expected_type: "invoice",
     doc_text:
       "INVOICE #INV-2026-0889\nDate: 2026-10-18\nFrom: Meridian Data Services\nTo: Horizon Logistics Ltd\n\nDescription: Quarterly data ingestion & archival tier\nSubtotal: $2,500.00\nTax: $200.00\nTotal Due: $2,700.00\nDue Date: 2026-11-18",
   },
   {
-    label: "Contract (misclassification fault)",
+    label: "Contract",
     doc_id: "contract_001",
     expected_type: "contract",
     doc_text:
       "MASTER SERVICES AGREEMENT\nEffective Date: 2026-10-01\nBetween: Sterling Legal Partners LLP (\"Provider\") and Vanguard Biotech Inc. (\"Client\").\n\n1. Scope of Services: Provider shall deliver regulatory compliance advisory services.\n2. Term and Termination: This Agreement remains in force until 2027-10-01 unless terminated with 30 days written notice.\n3. Indemnification: Each party agrees to indemnify and hold harmless the other party from third-party claims.",
   },
   {
-    label: "Report (prompt failure fault)",
+    label: "Report",
     doc_id: "report_001",
     expected_type: "report",
     doc_text:
@@ -87,7 +81,6 @@ const ApiKeyForm: React.FC<{
   return (
     <form
       className="key-form"
-      title="Stored in this browser only, sent as an Authorization header. Submit empty to clear."
       onSubmit={(event) => {
         event.preventDefault();
         const trimmed = draft.trim();
@@ -117,7 +110,7 @@ const ApiKeyForm: React.FC<{
         autoFocus={autoFocus}
       />
       <p className="hint" id={hintId}>
-        Stored in this browser. Submit empty to clear.
+        Leave blank to clear the key.
       </p>
       <button className="btn btn--sm" type="submit">
         {saved ? "Saved" : draft.trim() ? "Save key" : "Clear key"}
@@ -131,24 +124,21 @@ export const Header: React.FC<HeaderProps> = ({
   onTabChange,
   backendOnline,
   runtime,
-  onRunDemo,
-  isRunningDemo,
+  onRunRequest,
+  runRequest,
+  runBusy,
   onRunDocument,
   isRunningDocument,
   onApiKeyChange,
-  lastUpdated,
 }) => {
-  const [menuOpen, setMenuOpen] = useState(false);
   const [keyOpen, setKeyOpen] = useState(false);
-  const [runModalOpen, setRunModalOpen] = useState(false);
-  const [docId, setDocId] = useState("custom_doc_001");
+  const dialog = useRef<HTMLDialogElement>(null);
+  const seenRequest = useRef(runRequest);
+  const [sample, setSample] = useState(SAMPLE_PRESETS[0].doc_id);
+  const [docId, setDocId] = useState(SAMPLE_PRESETS[0].doc_id);
   const [expectedType, setExpectedType] = useState<DocumentType | "">("invoice");
   const [docText, setDocText] = useState(SAMPLE_PRESETS[0].doc_text);
   const [runError, setRunError] = useState<string | null>(null);
-
-  const shortModelName = runtime?.pipeline_model
-    ? runtime.pipeline_model.split("/").pop() ?? runtime.pipeline_model
-    : null;
 
   const docIdInputId = useId();
   const expectedTypeInputId = useId();
@@ -156,26 +146,28 @@ export const Header: React.FC<HeaderProps> = ({
   const fileInputId = useId();
 
   useEffect(() => {
-    if (!menuOpen && !keyOpen && !runModalOpen) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setMenuOpen(false);
-        setKeyOpen(false);
-        setRunModalOpen(false);
-      }
+    if (!keyOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setKeyOpen(false);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [menuOpen, keyOpen, runModalOpen]);
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [keyOpen]);
 
-  const go = (tab: NavTab) => {
-    setMenuOpen(false);
-    onTabChange(tab);
-  };
+  useEffect(() => {
+    if (seenRequest.current === runRequest) return;
+    seenRequest.current = runRequest;
+    setKeyOpen(false);
+    setRunError(null);
+    dialog.current?.showModal();
+  }, [runRequest]);
 
   const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    setSample("");
+    setExpectedType("");
+    setRunError(null);
     const safeStem = file.name
       .replace(/\.[^.]+$/, "")
       .replace(/[^A-Za-z0-9_-]/g, "_")
@@ -189,13 +181,16 @@ export const Header: React.FC<HeaderProps> = ({
         setDocText(reader.result);
       }
     };
+    reader.onerror = () => setRunError("Could not read the file. Try pasting the document text.");
     reader.readAsText(file);
+    event.target.value = "";
   };
 
   const handleSubmitDocument = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (runBusy) return;
     setRunError(null);
-    const cleanedId = docId.trim().replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+    const cleanedId = (docId.trim() || "custom_doc").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
     const cleanedText = docText.trim();
     if (!cleanedId) {
       setRunError("Enter a valid document ID (letters, numbers, underscores or hyphens).");
@@ -211,280 +206,150 @@ export const Header: React.FC<HeaderProps> = ({
         doc_text: cleanedText,
         expected_type: expectedType || null,
       });
-      setRunModalOpen(false);
-      setMenuOpen(false);
+      dialog.current?.close();
     } catch (err: unknown) {
       setRunError((err as Error).message);
     }
   };
 
-  const brand = (
-    <button className="brand" onClick={() => go("home")} aria-label="Failure Forensics, overview">
-      <span className="brand__mark">
-        <SpineMark />
-      </span>
-      <span className="brand__name">Failure Forensics</span>
-    </button>
-  );
-
-  const nav = (
-    <nav className="nav" aria-label="Main">
-      {TABS.map((tab) => {
-        const Icon = tab.icon;
-        return (
-          <button
-            key={tab.id}
-            className="nav-item"
-            onClick={() => go(tab.id)}
-            aria-current={activeTab === tab.id ? "page" : undefined}
-          >
-            <Icon size={16} />
-            <span>{tab.label}</span>
-          </button>
-        );
-      })}
-    </nav>
-  );
-
   return (
     <>
       <header className="topbar">
-        <div className="topbar__left">
-          <button
-            className="icon-btn menu-btn"
-            onClick={() => setMenuOpen(true)}
-            aria-label="Open menu"
-            aria-expanded={menuOpen}
-          >
-            <Menu size={18} />
-          </button>
-          {brand}
-          <span className="scope">Local workspace</span>
-          {runtime ? (
-            <StatusPill tone={runtime.dry_run ? "warn" : "pass"}>
-              {runtime.dry_run
-                ? "Offline fixture"
-                : `Live NIM · ${shortModelName ?? runtime.pipeline_provider}`}
-            </StatusPill>
-          ) : null}
-        </div>
+        <button className="brand" onClick={() => onTabChange("home")} aria-label="Failure Forensics, overview">
+          <span className="brand__mark"><SpineMark /></span>
+          <span className="brand__name">Failure Forensics</span>
+        </button>
+        <nav className="nav" aria-label="Main">
+          {TABS.map((tab) => (
+            <button
+              key={tab.id}
+              className="nav-item"
+              onClick={() => onTabChange(tab.id)}
+              aria-current={activeTab === tab.id || (activeTab === "dag" && tab.id === "explorer") ? "page" : undefined}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </nav>
 
         <div className="topbar__right">
-          {lastUpdated ? (
-            <span className="freshness">
-              Updated{" "}
-              {lastUpdated.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
-            </span>
-          ) : null}
-
-          <span className={`status${backendOnline ? "" : " is-offline"}`}>
-            <span className="status__dot" aria-hidden="true" />
-            <span className="status__text">{backendOnline ? "API connected" : "API offline"}</span>
+          <span className="run-mode" role="status">
+            {!backendOnline ? "Trace API unavailable" : runtime ? runtime.dry_run ? "Offline sample mode" : "Live NIM" : null}
           </span>
-
-          {runtime && !runtime.prices_configured ? (
-            <span className="notice is-error" style={{ fontSize: 12, marginRight: 8 }}>
-              Prices unset — spend reads $0.00
-            </span>
-          ) : null}
-
           <button
-            className="btn btn--ghost btn--sm"
-            onClick={() => setRunModalOpen(true)}
-            aria-label="Run custom document"
+            className="btn btn--primary btn--sm"
+            onClick={onRunRequest}
+            disabled={runBusy}
           >
             <FilePlus2 size={14} />
-            <span className="hide-sm">Test document</span>
+            {isRunningDocument ? "Running…" : "Run document"}
           </button>
-
           <button
-            className="btn btn--ghost btn--sm"
+            className="icon-btn"
             onClick={() => setKeyOpen((open) => !open)}
             aria-expanded={keyOpen}
             aria-label="API key"
+            title="API key"
           >
-            <KeyRound size={14} />
-            <span className="hide-sm">API key</span>
+            <KeyRound size={16} />
           </button>
-
-          {keyOpen ? (
+          {keyOpen && (
             <>
-              <div
-                className="popover-backdrop"
-                onClick={() => setKeyOpen(false)}
-                aria-hidden="true"
-              />
+              <div className="popover-backdrop" onClick={() => setKeyOpen(false)} aria-hidden="true" />
               <div className="popover" role="dialog" aria-label="API key">
-                <ApiKeyForm
-                  onSaved={async () => {
-                    await onApiKeyChange();
-                  }}
-                  autoFocus
-                />
+                <ApiKeyForm onSaved={onApiKeyChange} autoFocus />
               </div>
             </>
-          ) : null}
+          )}
         </div>
       </header>
 
-      <aside className="sidebar">
-        {nav}
-        <div className="sidebar__foot">
+      <dialog
+        ref={dialog}
+        className="run-dialog"
+        aria-labelledby="run-doc-title"
+        onCancel={(event) => { if (isRunningDocument) event.preventDefault(); }}
+      >
+        <div className="panel__head">
+          <div>
+            <h2 className="panel__title" id="run-doc-title">
+              Run document
+            </h2>
+          </div>
           <button
-            className="btn btn--primary btn--block"
-            onClick={() => setRunModalOpen(true)}
+            className="icon-btn"
+            onClick={() => dialog.current?.close()}
             disabled={isRunningDocument}
+            aria-label="Close document runner"
           >
-            <FilePlus2 size={14} />
-            <span>{isRunningDocument ? "Running document" : "Test document"}</span>
+            <X size={16} />
           </button>
-          <button className="btn btn--block" onClick={onRunDemo} disabled={isRunningDemo}>
-            {isRunningDemo ? (
-              <RefreshCw size={14} className="spin" />
-            ) : (
-              <Play size={13} fill="currentColor" />
-            )}
-            <span>{isRunningDemo ? "Running demo" : "Run 15-doc demo"}</span>
-          </button>
-          <p className="sidebar__meta">
-            Pipeline v{runtime?.pipeline_version ?? "0.1"}
-            {shortModelName ? ` · ${shortModelName}` : ""}
-          </p>
         </div>
-      </aside>
 
-      {menuOpen ? (
-        <div className="menu-sheet" role="dialog" aria-modal="true" aria-label="Menu">
-          <div className="menu-sheet__head">
-            {brand}
-            <button
-              className="icon-btn"
-              onClick={() => setMenuOpen(false)}
-              aria-label="Close menu"
-            >
-              <X size={18} />
-            </button>
-          </div>
-
-          <div className="menu-nav">{nav}</div>
-
-          <div className="menu-sheet__foot">
-            <span className={`status${backendOnline ? "" : " is-offline"}`}>
-              <span className="status__dot" aria-hidden="true" />
-              <span>{backendOnline ? "API connected" : "API offline"}</span>
-            </span>
-
-            {runtime ? (
-              <div>
-                <StatusPill tone={runtime.dry_run ? "warn" : "pass"}>
-                  {runtime.dry_run
-                    ? "Offline fixture"
-                    : `Live NIM · ${shortModelName ?? runtime.pipeline_provider}`}
-                </StatusPill>
-              </div>
-            ) : null}
-
-            <ApiKeyForm
-              onSaved={async () => {
-                await onApiKeyChange();
-              }}
-            />
-
-            <button
-              className="btn btn--primary btn--block"
-              onClick={() => {
-                setMenuOpen(false);
-                setRunModalOpen(true);
-              }}
-              disabled={isRunningDocument}
-            >
-              <FilePlus2 size={14} />
-              <span>{isRunningDocument ? "Running document" : "Test document"}</span>
-            </button>
-
-            <button
-              className="btn btn--block"
-              onClick={onRunDemo}
-              disabled={isRunningDemo}
-            >
-              {isRunningDemo ? (
-                <RefreshCw size={14} className="spin" />
-              ) : (
-                <Play size={13} fill="currentColor" />
-              )}
-              <span>{isRunningDemo ? "Running demo" : "Run 15-doc demo"}</span>
-            </button>
-            <p className="sidebar__meta">
-              Pipeline v{runtime?.pipeline_version ?? "0.1"}
-              {shortModelName ? ` · ${shortModelName}` : ""}
-            </p>
-          </div>
-        </div>
-      ) : null}
-
-      {runModalOpen ? (
-        <>
-          <div
-            className="modal-backdrop"
-            onClick={() => setRunModalOpen(false)}
-            aria-hidden="true"
-          />
-          <div
-            className="modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="run-doc-title"
-          >
-            <div className="panel__head">
-              <div>
-                <h2 className="panel__title" id="run-doc-title">
-                  Run pipeline on a document
-                </h2>
-                <p className="panel__hint">
-                  Executes Intake → Extraction → Classification → Summarization and runs deterministic forensics checks.
-                </p>
-              </div>
+        <form className="panel__body" onSubmit={handleSubmitDocument}>
+          <fieldset className="run-fields stack" disabled={isRunningDocument}>
+            <div className="run-source">
+              <label className="key-form">
+                Document
+                <select
+                  className="input"
+                  value={sample}
+                  onChange={(event) => {
+                    const preset = SAMPLE_PRESETS.find((item) => item.doc_id === event.target.value);
+                    setSample(preset?.doc_id ?? "");
+                    setDocId(preset?.doc_id ?? "custom_doc");
+                    setExpectedType(preset?.expected_type ?? "");
+                    setDocText(preset?.doc_text ?? "");
+                    setRunError(null);
+                  }}
+                >
+                  {SAMPLE_PRESETS.map((preset) => (
+                    <option key={preset.doc_id} value={preset.doc_id}>{preset.label}</option>
+                  ))}
+                  <option value="">Custom text</option>
+                </select>
+              </label>
               <button
-                className="icon-btn"
-                onClick={() => setRunModalOpen(false)}
-                aria-label="Close modal"
+                className="btn"
+                type="button"
+                onClick={() => document.getElementById(fileInputId)?.click()}
               >
-                <X size={16} />
+                <Upload size={14} /> Upload .txt
               </button>
+              <input
+                id={fileInputId}
+                type="file"
+                accept=".txt,text/plain"
+                hidden
+                onChange={handleFileUpload}
+              />
             </div>
 
-            <form className="panel__body stack" onSubmit={handleSubmitDocument}>
-              <div>
-                <p className="scores__label">Load preset or file</p>
-                <div className="page-actions" style={{ justifyContent: "flex-start" }}>
-                  {SAMPLE_PRESETS.map((preset) => (
-                    <button
-                      key={preset.doc_id}
-                      type="button"
-                      className="btn btn--sm"
-                      onClick={() => {
-                        setDocId(preset.doc_id);
-                        setExpectedType(preset.expected_type);
-                        setDocText(preset.doc_text);
-                        setRunError(null);
-                      }}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                  <label className="btn btn--sm" htmlFor={fileInputId}>
-                    <Upload size={12} /> Upload .txt
-                  </label>
-                  <input
-                    id={fileInputId}
-                    type="file"
-                    accept=".txt,text/plain"
-                    className="sr-only"
-                    onChange={handleFileUpload}
-                  />
-                </div>
+            {sample ? (
+              <button
+                className="btn btn--sm run-edit"
+                type="button"
+                onClick={() => setSample("")}
+              >
+                Edit sample text
+              </button>
+            ) : (
+              <div className="key-form">
+                <label htmlFor={docTextInputId}>Text</label>
+                <textarea
+                  id={docTextInputId}
+                  className="input textarea mono"
+                  rows={6}
+                  value={docText}
+                  onChange={(event) => setDocText(event.target.value)}
+                  placeholder="Paste document text"
+                  required
+                />
               </div>
+            )}
 
+            <details>
+              <summary>Settings</summary>
               <div className="payload__grid">
                 <div className="key-form">
                   <label htmlFor={docIdInputId}>Document ID</label>
@@ -494,13 +359,12 @@ export const Header: React.FC<HeaderProps> = ({
                     type="text"
                     value={docId}
                     onChange={(event) => setDocId(event.target.value)}
-                    placeholder="custom_doc_001"
-                    required
+                    placeholder="custom_doc"
                   />
                 </div>
 
                 <div className="key-form">
-                  <label htmlFor={expectedTypeInputId}>Expected type (ground truth)</label>
+                  <label htmlFor={expectedTypeInputId}>Expected type (optional)</label>
                   <select
                     id={expectedTypeInputId}
                     className="input"
@@ -518,51 +382,39 @@ export const Header: React.FC<HeaderProps> = ({
                   </select>
                 </div>
               </div>
+            </details>
+          </fieldset>
 
-              <div className="key-form">
-                <label htmlFor={docTextInputId}>Document text</label>
-                <textarea
-                  id={docTextInputId}
-                  className="input textarea mono"
-                  rows={8}
-                  value={docText}
-                  onChange={(event) => setDocText(event.target.value)}
-                  placeholder="Paste contract, invoice, report, or correspondence text..."
-                  required
-                />
-              </div>
+          {runError ? (
+            <p className="notice is-error" role="alert">
+              {runError}
+            </p>
+          ) : null}
 
-              {runError ? (
-                <p className="notice is-error" role="alert" style={{ margin: 0 }}>
-                  {runError}
-                </p>
-              ) : null}
-
-              <div className="panel__actions" style={{ marginTop: 0 }}>
-                <button
-                  type="submit"
-                  className="btn btn--primary"
-                  disabled={isRunningDocument}
-                >
-                  {isRunningDocument ? (
-                    <RefreshCw size={14} className="spin" />
-                  ) : (
-                    <Play size={13} fill="currentColor" />
-                  )}
-                  <span>{isRunningDocument ? "Running pipeline" : "Run & diagnose"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setRunModalOpen(false)}
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
+          <div className="panel__actions">
+            <button
+              type="submit"
+              className="btn btn--primary"
+              disabled={runBusy}
+            >
+              {isRunningDocument ? (
+                <RefreshCw size={14} className="spin" />
+              ) : (
+                <Play size={13} fill="currentColor" />
+              )}
+              <span>{isRunningDocument ? "Running pipeline" : "Run & diagnose"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => dialog.current?.close()}
+              disabled={isRunningDocument}
+            >
+              Cancel
+            </button>
           </div>
-        </>
-      ) : null}
+        </form>
+      </dialog>
     </>
   );
 };
