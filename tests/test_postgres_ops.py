@@ -46,9 +46,9 @@ pytestmark = [
 ]
 
 
-def _span() -> Span:
+def _span(trace_id: str) -> Span:
     return Span(
-        trace_id="t",
+        trace_id=trace_id,
         step_name="extraction",
         input_json="{}",
         output_json="{}",
@@ -60,8 +60,9 @@ def _span() -> Span:
     )
 
 
-def _trace() -> Trace:
-    trace = Trace(document_id="d1", tenant_id=DEFAULT_TENANT_ID, spans=[_span()])
+def _trace(document_id: str = "d1") -> Trace:
+    trace = Trace(document_id=document_id, tenant_id=DEFAULT_TENANT_ID)
+    trace.spans.append(_span(trace.trace_id))
     return trace
 
 
@@ -102,12 +103,7 @@ def test_pool_exhaustion_queues_and_succeeds(monkeypatch: pytest.MonkeyPatch) ->
         n = 25
 
         def save(i: int) -> Path:
-            trace = Trace(
-                document_id=f"doc_pool_exhaust_{i}",
-                tenant_id=DEFAULT_TENANT_ID,
-                spans=[_span()],
-            )
-            return st.save_trace(trace)
+            return st.save_trace(_trace(f"doc_pool_exhaust_{i}"))
 
         with ThreadPoolExecutor(max_workers=n) as pool:
             futures = [pool.submit(save, i) for i in range(n)]
