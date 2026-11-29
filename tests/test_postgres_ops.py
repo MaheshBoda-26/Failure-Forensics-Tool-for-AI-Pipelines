@@ -12,16 +12,19 @@ stays hermetic.
 
 from __future__ import annotations
 
-import asyncio
 import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from forensics.config import reset_settings
 from forensics.models import DEFAULT_TENANT_ID, Span, Trace
-from forensics.storage_postgres import PostgresStorage
+
+if TYPE_CHECKING:
+    from forensics.storage_postgres import PostgresStorage
 
 PG_URL = os.environ.get("FORENSICS_TEST_POSTGRES_URL", "")
 
@@ -62,8 +65,15 @@ def _trace() -> Trace:
     return trace
 
 
+@pytest.fixture(autouse=True)
+def postgres_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", PG_URL)
+
+
 @pytest.fixture
 def storage() -> Iterator[PostgresStorage]:
+    from forensics.storage_postgres import PostgresStorage
+
     reset_settings()
     st = PostgresStorage()
     try:
@@ -84,12 +94,14 @@ def test_pool_exhaustion_queues_and_succeeds(monkeypatch: pytest.MonkeyPatch) ->
     """
     monkeypatch.setenv("PG_POOL_MIN", "0")
     monkeypatch.setenv("PG_POOL_MAX", "2")
+    from forensics.storage_postgres import PostgresStorage
+
     reset_settings()
     st = PostgresStorage()
     try:
         n = 25
 
-        def save(i: int) -> Trace | None:
+        def save(i: int) -> Path:
             trace = Trace(
                 document_id=f"doc_pool_exhaust_{i}",
                 tenant_id=DEFAULT_TENANT_ID,
@@ -122,12 +134,16 @@ def test_connection_kill_reconnects(storage: PostgresStorage) -> None:
     async def _kill() -> None:
         p = await storage._get_pool()
         async with p.acquire() as conn:
-            pid = conn.get_server_pid() if hasattr(conn, "get_server_pid") else None
-        if pid is not None:
-            async with p.acquire() as conn:
-                await conn.execute("SELECT pg_terminate_backend($1)", pid)
+            pid = conn.get_server_pid()
+        import asyncpg
 
-    asyncio.run(_kill())
+        admin = await asyncpg.connect(PG_URL)
+        try:
+            assert await admin.fetchval("SELECT pg_terminate_backend($1)", pid)
+        finally:
+            await admin.close()
+
+    storage._run_coro(_kill())
 
     # Next operation must succeed on a fresh connection.
     trace = storage.save_trace(_trace())
@@ -170,7 +186,7 @@ def test_long_running_transaction_does_not_wedge_pool(storage: PostgresStorage) 
             await conn.execute("BEGIN")
             await conn.execute("SELECT 1")
 
-    asyncio.run(_open_and_close())
+    storage._run_coro(_open_and_close())
 
     # The pool must still serve a fresh operation.
     trace = storage.save_trace(_trace())

@@ -109,6 +109,7 @@ class PostgresStorage(StorageBase):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._loop_lock = threading.Lock()
+        self._pool_lock = asyncio.Lock()
         self._timeout = 60.0
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
@@ -151,17 +152,23 @@ class PostgresStorage(StorageBase):
         database failed on its first query with "relation does not exist". The
         pool is the thing that knows when the schema must exist, so it ensures it.
         """
-        if self._pool is None:
-            from forensics.config import get_settings
+        async with self._pool_lock:
+            if self._pool is None:
+                from forensics.config import get_settings
 
-            settings = get_settings()
-            self._pool = await asyncpg.create_pool(
-                self._database_url,
-                min_size=settings.pg_pool_min,
-                max_size=settings.pg_pool_max,
-                command_timeout=30,
-            )
-            await self._init_schema()
+                settings = get_settings()
+                pool = await asyncpg.create_pool(
+                    self._database_url,
+                    min_size=settings.pg_pool_min,
+                    max_size=settings.pg_pool_max,
+                    command_timeout=30,
+                )
+                try:
+                    await self._init_schema(pool)
+                except BaseException:
+                    await pool.close()
+                    raise
+                self._pool = pool
         return self._pool
 
     async def _aclose(self) -> None:
@@ -188,6 +195,7 @@ class PostgresStorage(StorageBase):
                 logger.exception("Closing the PostgreSQL pool failed")
         loop, thread = self._loop, self._thread
         self._loop, self._thread = None, None
+        self._pool_lock = asyncio.Lock()
         with self._loop_lock:
             loop.call_soon_threadsafe(loop.stop)
         if thread is not None:
@@ -202,11 +210,8 @@ class PostgresStorage(StorageBase):
         async with pool.acquire() as conn:
             yield conn
 
-    async def _init_schema(self) -> None:
+    async def _init_schema(self, pool: asyncpg.Pool) -> None:
         """Initialize all database tables in PostgreSQL (idempotent)."""
-        pool = self._pool
-        if pool is None:  # pragma: no cover - only reachable via a direct call
-            pool = await self._get_pool()
         async with pool.acquire() as conn:
             # Traces and spans
             await conn.execute(
@@ -345,6 +350,16 @@ class PostgresStorage(StorageBase):
                 """
             )
 
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tenants (
+                    tenant_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    active BOOLEAN DEFAULT TRUE
+                )
+                """
+            )
             # Prompt templates table (spec 09)
             await conn.execute(
                 """
@@ -385,17 +400,6 @@ class PostgresStorage(StorageBase):
                 """
             )
 
-            # Auth tables
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS tenants (
-                    tenant_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL,
-                    active BOOLEAN DEFAULT TRUE
-                )
-                """
-            )
             await conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS api_keys (
