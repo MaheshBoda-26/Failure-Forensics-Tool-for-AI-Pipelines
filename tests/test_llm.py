@@ -66,6 +66,41 @@ def _client(handler: object, tmp_path: Path, **kw: object) -> NIMClient:
     )
 
 
+async def test_redaction_bypasses_raw_response_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forensics.config import reset_settings
+
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        content = json.dumps({"entities": [], "raw_response": f"Reply {calls}: person@example.com"})
+        return httpx.Response(200, json=_completion(content))
+
+    monkeypatch.setenv("CACHE_ENABLED", "true")
+    monkeypatch.setenv("PII_REDACTION_ENABLED", "false")
+    unredacted = _client(handler, tmp_path)
+    try:
+        await unredacted.structured(_model(), "Previously cached document", ExtractionOutput)
+    finally:
+        await unredacted.close()
+
+    monkeypatch.setenv("PII_REDACTION_ENABLED", "true")
+    reset_settings()
+    redacted = _client(handler, tmp_path)
+    try:
+        replay = await redacted.structured(_model(), "Previously cached document", ExtractionOutput)
+        assert replay.parsed.raw_response == "Reply 2: person@example.com"
+        await redacted.structured(_model(), "New document", ExtractionOutput)
+    finally:
+        await redacted.close()
+
+    assert calls == 3
+    assert len(list((tmp_path / "cache").glob("*.json"))) == 1
+
+
 # --- Finding #2: tier 2 must engage when the model returns invalid JSON -----
 
 

@@ -609,7 +609,12 @@ class NIMClient:
         self.dry_run = dry_run
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
-        self.cache = ResponseCache(cache_dir or settings.cache_dir, settings.cache_enabled)
+        # Cached completions contain raw model output and can echo sensitive
+        # input. Redacting cache entries would silently alter pipeline results.
+        self.cache = ResponseCache(
+            cache_dir or settings.cache_dir,
+            settings.cache_enabled and not settings.pii_redaction_enabled,
+        )
         self.spend_tracker = SpendTracker(
             settings.spend_cap_per_run_usd,
             settings.spend_cap_global_usd,

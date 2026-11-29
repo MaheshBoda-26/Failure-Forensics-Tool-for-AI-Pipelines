@@ -224,20 +224,19 @@ def _corrected_output_holds(case: EvalCase, trace: Trace) -> bool:
         return False
     actual_entities = output.get("entities")
     if not isinstance(actual_entities, list):
-        # A non-extraction step: the reference has nothing to compare here.
-        return True
+        return case.failing_step != "extraction"
 
-    allowed = {
+    expected_values = {
         entity.get("value")
         for entity in expected_entities
         if isinstance(entity, dict) and isinstance(entity.get("value"), str)
     }
+    actual_values: set[str] = set()
     for entity in actual_entities:
         if not isinstance(entity, dict) or not isinstance(entity.get("value"), str):
             return False
-        if entity["value"] not in allowed:
-            return False
-    return True
+        actual_values.add(entity["value"])
+    return actual_values == expected_values
 
 
 async def run_eval_case(

@@ -5,6 +5,7 @@ depends on: a trace recording `model_id="fake-model"` with zero tokens and zero
 cost cannot support post-mortem cost or accuracy analysis.
 """
 
+import asyncio
 import contextlib
 import json
 import sqlite3
@@ -19,6 +20,7 @@ from forensics.tracing import (
     StepTelemetry,
     compute_trace_status,
     finalize_trace,
+    get_current_span,
     record_telemetry,
     trace_context,
     traced_step,
@@ -100,6 +102,27 @@ async def test_all_successful_spans_leave_trace_success() -> None:
 
     assert ctx.trace is not None
     assert ctx.trace.status is TraceStatus.SUCCESS
+
+
+async def test_concurrent_steps_own_their_span_context() -> None:
+    @traced_step("lookup")
+    async def lookup(value: str) -> str:
+        span = get_current_span()
+        assert span is not None
+        await asyncio.sleep(0)
+        assert get_current_span() is span
+        return value
+
+    with trace_context(document_id="d1") as ctx:
+        first = lookup("first")
+        second = lookup("second")
+        before = get_current_span()
+        assert await asyncio.gather(first, second) == ["first", "second"]
+        assert before is None
+        assert get_current_span() is None
+
+    assert ctx.trace is not None
+    assert len({span.span_id for span in ctx.trace.spans}) == 2
 
 
 async def test_spans_inherit_the_trace_tenant(tmp_path: Path) -> None:

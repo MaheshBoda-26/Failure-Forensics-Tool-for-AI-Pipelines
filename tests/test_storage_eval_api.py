@@ -810,6 +810,30 @@ async def test_run_eval_case_records_the_original_document_id() -> None:
     assert pipeline.seen_document_ids == ["contract_001"]
 
 
+async def test_extraction_eval_requires_grounded_reference_entities() -> None:
+    from forensics.eval_simple import run_eval_case
+
+    reference = json.loads(_clean_trace().spans[1].output_json)
+    case = _eval_case("t_trace")
+    case.corrected_output = reference
+    case.category = FailureCategory.EXTRACTION_HALLUCINATION
+
+    empty = await run_eval_case(
+        case,
+        _StubPipeline([("extraction", {"entities": []})]),  # type: ignore[arg-type]
+        DOC,
+    )
+    complete = await run_eval_case(
+        case,
+        _StubPipeline([("extraction", reference)]),  # type: ignore[arg-type]
+        DOC,
+    )
+
+    assert empty.details["global_pass"] is True
+    assert empty.fixed is False
+    assert complete.fixed is True
+
+
 async def test_expected_type_decides_whether_a_misclassification_is_a_failure() -> None:
     """The bug: without the label, a wrong classification passed every check.
 

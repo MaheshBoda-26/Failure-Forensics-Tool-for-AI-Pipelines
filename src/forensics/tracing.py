@@ -325,10 +325,9 @@ def traced_step(step_name: str) -> Callable[[F], F]:
                 # step runs, not when the span is written.
                 started_at=started_at,
             )
-            token = _current_span.set(span)
 
             def record(elapsed_ms: int, result: Any, error: str | None) -> None:
-                span.status = "failure" if error else "success"
+                span.status = "failure" if error is not None else "success"
                 span.latency_ms = elapsed_ms
                 span.error = error
                 span.output_json = _serialize_payload(result)
@@ -364,8 +363,9 @@ def traced_step(step_name: str) -> Callable[[F], F]:
             # Fast path: an async step is detected BEFORE running it, so the
             # span brackets the awaited work instead of the coroutine creation.
             if inspect.iscoroutinefunction(func):
-                return _await_and_record(func(*args, **kwargs), trace, record, started_at, token)
+                return _await_and_record(func(*args, **kwargs), span, record)
 
+            token = _current_span.set(span)
             try:
                 try:
                     result = func(*args, **kwargs)
@@ -386,18 +386,18 @@ def traced_step(step_name: str) -> Callable[[F], F]:
 
 async def _await_and_record(
     awaitable: Any,
-    trace: Trace,
+    span: Span,
     record: Callable[[int, Any, str | None], None],
-    started_at: datetime,
-    token: contextvars.Token[Span | None] | None = None,
 ) -> Any:
     """Await an async traced step and record exactly one span for it.
 
-    `started_at` is captured by the sync wrapper before the coroutine is created,
-    so the recorded span brackets the awaited work. The context token is reset
-    here because only this coroutine can run its `finally`.
+    The task that executes the coroutine owns its span context. Creating a
+    token in the caller would leak that span into the caller and make the
+    token unusable when `gather` or `create_task` runs the step elsewhere.
     """
+    span.started_at = _utc_now()
     start_time = time.perf_counter()
+    token = _current_span.set(span)
     try:
         try:
             result = await awaitable
@@ -407,8 +407,7 @@ async def _await_and_record(
         record(int((time.perf_counter() - start_time) * 1000), result, None)
         return result
     finally:
-        if token is not None:
-            _current_span.reset(token)
+        _current_span.reset(token)
 
 
 def span_cost_usd(span: Span) -> float:
