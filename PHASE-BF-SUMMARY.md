@@ -242,7 +242,7 @@ All gaps catalogued in `docs/limitations.md` were turned into sequenced, testabl
 - `check_propagation` skips (pass-with-note) when upstream classification carries no salient definitional terminology; `find_root_cause` attributes the earliest failing step as root cause and lists later `propagation` failures as downstream evidence (`docs/limitations.md` §11). Benchmark accuracy unchanged at **100.0%**.
 
 **Phase 4 — Queue fairness & worker health**:
-- `QUEUE_MAX_INFLIGHT_PER_TENANT` (default 0 = unlimited): `Queue.dequeue` excludes tenants whose `pending`+`running` count reaches the cap, in the same atomic `UPDATE ... RETURNING` claim (SQLite + PostgreSQL), so one tenant cannot starve the queue.
+- `QUEUE_MAX_INFLIGHT_PER_TENANT` (default 0 = unlimited): `Queue.dequeue` excludes tenants whose `running` count reaches the cap, in the same atomic `UPDATE ... RETURNING` claim (SQLite + PostgreSQL), so one tenant cannot starve the queue.
 - `QUEUE_MAX_ATTEMPTS` + `QUEUE_DEAD_LETTER_ENABLED` (default true): jobs that exhaust retries move to `DEAD` instead of `failed`, so poison jobs stop retrying forever.
 - `Queue.stats()`: counts by status, oldest pending age, per-tenant in-flight; exposed via `GET /queue/stats`, `forensics queue stats`, and `forensics queue requeue --dead` (ADR 0017; `docs/limitations.md` §17).
 

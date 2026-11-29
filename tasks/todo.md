@@ -55,3 +55,15 @@
 - The hosted smoke script passed. The service loaded five historical traces at startup. The demo endpoint then saved 15 new traces, and eval run `85e30fc6315d` replayed one case successfully. The local transcript is `data/cache/render-release/hosted-smoke.log`.
 - Strict price validation passed before the separate NVIDIA NIM run of `invoice_001`. All four steps succeeded with 2,921 tokens and a $0.00136 application estimate. The local trace is `data/cache/live-nim-5Rxw3e/traces/858c7ec993b0.json`.
 - The public service reseeds on startup. Storage is ephemeral, and the first request after idle can take longer.
+
+## Codebase review
+
+- [x] Review authorization, tenant isolation, pipeline persistence, workers, frontend and CI.
+- [x] Correct confirmed defects and remove redundant paths.
+- [x] Run regression checks and record results.
+
+### Verification
+
+- Ruff, strict mypy, and 616 non-live Python tests passed. The PostgreSQL suite passed all 19 tests on four consecutive runs against PostgreSQL 15.
+- All 21 frontend tests and the production build passed. The integrated local smoke test confirmed a diagnosis and successfully replayed its eval case.
+- Dependency audits reported zero known advisories in the updated Python and frontend locks. The live CI trace and pricing paths were exercised with a mocked NVIDIA transport.

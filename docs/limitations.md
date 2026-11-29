@@ -460,7 +460,7 @@ is retried up to `QUEUE_MAX_ATTEMPTS` and then left `failed`.
 **Resolution**: two opt-in knobs (ADR 0017):
 
 * `QUEUE_MAX_INFLIGHT_PER_TENANT` (default `0` = unlimited): `Queue.dequeue`
-  excludes tenants whose `pending`+`running` count is `>= cap` from the atomic
+  excludes tenants whose `running` count is `>= cap` from the atomic
   claim, so one tenant cannot starve the queue. No broker, no weighted fair
   queueing.
 * `QUEUE_DEAD_LETTER_ENABLED` (default `true`): `Queue.fail` marks a job

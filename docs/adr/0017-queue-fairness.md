@@ -19,7 +19,7 @@ behaviour unchanged.
 
 ## Decision
 - **`QUEUE_MAX_INFLIGHT_PER_TENANT`** (`int`, default `0` = unlimited): when set,
-  `Queue.dequeue` excludes tenants whose `pending`+`running` job count is `>= cap`
+  `Queue.dequeue` excludes tenants whose `running` job count is `>= cap`
   from the atomic claim subquery (both SQLite and PostgreSQL). One tenant cannot
   starve the queue, and the exclusion is part of the same atomic `UPDATE … RETURNING`
   so two workers cannot both claim past a tenant's cap. No broker, no weighted fair

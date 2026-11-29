@@ -372,7 +372,7 @@ fails immediately instead of at the first request.
 | Custom checks | `CHECK_PLUGINS=mod:fn` | Domain checks join the deterministic suite |
 | Judge LLM | `JUDGE_ENABLED=true` | Optional semantic second opinion |
 | Job Reaper | `QUEUE_STALL_TIMEOUT=300` | Auto-reclaim stalled jobs from crashed workers |
-| Queue fairness | `QUEUE_MAX_INFLIGHT_PER_TENANT` | Per-tenant cap on concurrent pending/running jobs; one tenant can't starve the queue |
+| Queue fairness | `QUEUE_MAX_INFLIGHT_PER_TENANT` | Per-tenant cap on concurrently running jobs; one tenant can't starve the queue |
 | Dead letter | `QUEUE_MAX_ATTEMPTS`, `QUEUE_DEAD_LETTER_ENABLED` | Jobs that exhaust retries move to `dead` instead of retrying forever |
 | Prompt templates | `QUEUE_PAYLOAD_MODE=reference` | Store only `{doc_id, expected_type}` in the queue; worker resolves text at claim time |
 | Prompt archive | (automatic) | Prompt templates archived per version; `forensics prompts list/show` |
