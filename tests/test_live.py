@@ -24,82 +24,65 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from dotenv import dotenv_values
 
 from forensics.analyzer_simple import analyze_trace
 from forensics.config import get_settings, reset_settings
 from forensics.llm import QuotaExhaustedError, RateLimitError, using_llm_client
 from forensics.models import Document, DocumentType, Trace
 from forensics.pipeline import Pipeline
-from forensics.tracing import trace_context
+from forensics.tracing import finalize_trace, trace_context
 
 pytestmark = pytest.mark.live
 
-_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
-
-#: Paths the hermetic suite redirects to `tmp_path`. Applying `.env` over them
-#: would write real traces into the repository from a test run.
-_ISOLATED_SETTINGS = frozenset(
-    {
-        "DATA_DIR",
-        "TRACES_DIR",
-        "DB_PATH",
-        "CACHE_DIR",
-        "SPEND_FILE",
-        "SCHEDULER_DB_PATH",
-    }
-)
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 #: The obviously-fake key `tests/conftest.py` installs for offline tests.
 _FAKE_KEY_PREFIX = "nvapi-test"
 
 
-def _dotenv() -> dict[str, str]:
-    """Read `.env` without adding a dependency, ignoring comments and blanks."""
-    if not _ENV_PATH.exists():
-        return {}
-    values: dict[str, str] = {}
-    for line in _ENV_PATH.read_text().splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        name, _, value = stripped.partition("=")
-        values[name.strip()] = value.strip()
-    return values
-
-
-def _real_api_key(values: dict[str, str]) -> str | None:
+def _real_api_key() -> str | None:
     """The real key from the environment or `.env`, never the synthetic one."""
-    for candidate in (os.environ.get("FORENSICS_LIVE_API_KEY"), values.get("NVIDIA_API_KEY")):
+    for candidate in (
+        os.environ.get("FORENSICS_LIVE_API_KEY"),
+        os.environ.get("NVIDIA_API_KEY"),
+        dotenv_values(_REPO_ROOT / ".env").get("NVIDIA_API_KEY"),
+    ):
         if candidate and not candidate.startswith(_FAKE_KEY_PREFIX):
             return candidate
     return None
 
 
 @pytest.fixture(autouse=True)
-def real_nim_configuration(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Replace conftest's synthetic model configuration with the real one.
-
-    `conftest.py` deliberately overrides every model id and the key (hermetic
-    suite). A live test is the one place that must undo that, while keeping the
-    temporary data paths it established.
-    """
-    values = _dotenv()
-    key = _real_api_key(values)
+def real_nim_configuration(
+    monkeypatch: pytest.MonkeyPatch, isolated_data_dir: Path
+) -> Iterator[None]:
+    """Use the real model configuration and keep live test state isolated."""
+    key = _real_api_key()
     if key is None:
         pytest.skip("no real NVIDIA_API_KEY configured (set one in .env or FORENSICS_LIVE_API_KEY)")
+    if os.environ.get("CI") == "true" and any(
+        not os.environ.get(name, "").strip()
+        for name in (
+            "PIPELINE_MODEL_PRICE_IN",
+            "PIPELINE_MODEL_PRICE_OUT",
+            "PIPELINE_FALLBACK_MODEL_PRICE_IN",
+            "PIPELINE_FALLBACK_MODEL_PRICE_OUT",
+        )
+    ):
+        pytest.skip("configure input and output model rates for the CI smoke spend caps")
 
-    for name, value in values.items():
-        if name in _ISOLATED_SETTINGS:
-            continue
-        monkeypatch.setenv(name, value)
     monkeypatch.setenv("NVIDIA_API_KEY", key)
     monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("JUDGE_ENABLED", "false")
+    monkeypatch.setenv("OTEL_EXPORTER", "none")
+    monkeypatch.setenv("PII_REDACTION_ENABLED", "true")
+    monkeypatch.setenv("CHECK_PLUGINS", "")
+    if trace_dir := os.environ.get("FORENSICS_LIVE_TRACE_DIR"):
+        monkeypatch.setenv("TRACES_DIR", trace_dir)
 
     reset_settings()
-    settings = get_settings()
-    if settings.dry_run:
-        pytest.skip("DRY_RUN=true in .env; live tests require a real model call")
-
+    get_settings()
     yield
     reset_settings()
 
@@ -107,11 +90,9 @@ def real_nim_configuration(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.mark.asyncio
 async def test_live_pipeline_run_is_grounded_and_diagnosable() -> None:
     """One document, end to end, against the real configured model."""
-    settings = get_settings()
-    doc_path = settings.dataset_dir / "documents" / "invoice_001.txt"
-    if not doc_path.exists():
-        pytest.skip(f"dataset document missing: {doc_path}")
-
+    # Publish evidence only for this tracked synthetic fixture. DATASET_DIR can
+    # point elsewhere at runtime and must not control the CI artifact input.
+    doc_path = _REPO_ROOT / "dataset" / "documents" / "invoice_001.txt"
     document = Document(content=doc_path.read_text())
 
     try:
@@ -125,7 +106,13 @@ async def test_live_pipeline_run_is_grounded_and_diagnosable() -> None:
         # a product pass or a product failure.
         pytest.skip(f"NVIDIA NIM quota unavailable for the live smoke test: {exc}")
 
-    # The configuration says which model; the reply must come from one.
+    trace: Trace | None = ctx.trace
+    assert trace is not None
+    trace.expected_type = DocumentType.INVOICE
+    diagnosis = analyze_trace(trace, document.content, expected_type="invoice")
+    trace.root_cause_step = diagnosis.root_cause_step
+    finalize_trace(trace, write_sqlite_index=False)
+
     assert result.classification.document_type is DocumentType.INVOICE
     assert result.extraction.entities, "the real model extracted no entities"
     assert result.summarization.summary.strip()
@@ -135,9 +122,5 @@ async def test_live_pipeline_run_is_grounded_and_diagnosable() -> None:
     grounded = [entity.value for entity in result.extraction.entities]
     assert any(value in document.content for value in grounded)
 
-    trace: Trace | None = ctx.trace
-    assert trace is not None
     assert sum(span.latency_ms for span in trace.spans) > 0, "a zero-latency trace is DRY_RUN"
-
-    diagnosis = analyze_trace(trace, document.content, expected_type="invoice")
     assert diagnosis.root_cause_step == "none", diagnosis.evidence_chain

@@ -43,7 +43,9 @@ _TEST_MODEL_ENV = {
 
 
 @pytest.fixture(autouse=True)
-def isolated_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
+def isolated_data_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[Path]:
     """Redirect the default data paths at every relative `data/` reference."""
     data_dir = tmp_path / "data"
 
@@ -57,12 +59,16 @@ def isolated_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     monkeypatch.setenv("SPEND_FILE", str(data_dir / "spend.json"))
     monkeypatch.setenv("SCHEDULER_DB_PATH", str(data_dir / "scheduler.db"))
 
-    for key, value in _TEST_MODEL_ENV.items():
-        monkeypatch.setenv(key, value)
+    if request.node.get_closest_marker("live") is None:
+        for key, value in _TEST_MODEL_ENV.items():
+            monkeypatch.setenv(key, value)
 
     # Settings is a cached singleton; drop any instance built before this ran.
     from forensics.config import reset_settings
+    from forensics.storage import reset_storage
 
     reset_settings()
+    reset_storage()
     yield tmp_path
+    reset_storage()
     reset_settings()
