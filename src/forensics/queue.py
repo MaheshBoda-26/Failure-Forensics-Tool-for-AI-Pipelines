@@ -277,10 +277,8 @@ class JobQueue:
     def dequeue(self, worker_id: str, concurrency: int = 1, stall_timeout: int = 300) -> list[Job]:
         """Atomically claim up to `concurrency` pending jobs, highest priority first.
 
-        When `QUEUE_MAX_INFLIGHT_PER_TENANT` is set (> 0), tenants that already
-        have that many jobs `pending` or `running` are skipped so one tenant
-        cannot starve the queue. The exclusion is part of the atomic claim, so two
-        workers cannot both claim past a tenant's cap.
+        A positive per-tenant cap limits concurrent running jobs. Pending work
+        stays eligible whenever a tenant has an available slot.
         """
         claimed: list[Job] = []
         now_dt = datetime.now(UTC)
@@ -295,7 +293,11 @@ class JobQueue:
 
             async def _pg_dequeue() -> list[Job]:
                 rows_claimed: list[Job] = []
-                async with storage._conn() as conn:
+                async with storage._conn() as conn, conn.transaction():
+                    if cap > 0:
+                        # Serialize capacity checks across workers. SKIP LOCKED alone
+                        # only protects the selected job, not the tenant's slot.
+                        await conn.execute("LOCK TABLE job_queue IN SHARE ROW EXCLUSIVE MODE")
                     for _ in range(max(concurrency, 0)):
                         if cap > 0:
                             row = await conn.fetchrow(
@@ -308,9 +310,9 @@ class JobQueue:
                                     WHERE status = $5
                                       AND tenant_id NOT IN (
                                           SELECT tenant_id FROM job_queue
-                                          WHERE status IN ($6, $7)
+                                          WHERE status = $6
                                           GROUP BY tenant_id
-                                          HAVING COUNT(*) >= $8
+                                          HAVING COUNT(*) >= $7
                                       )
                                     ORDER BY priority DESC, created_at
                                     FOR UPDATE SKIP LOCKED
@@ -322,7 +324,6 @@ class JobQueue:
                                 now_dt,
                                 worker_id,
                                 expires_at,
-                                JobStatus.PENDING.value,
                                 JobStatus.PENDING.value,
                                 JobStatus.RUNNING.value,
                                 cap,
@@ -368,7 +369,7 @@ class JobQueue:
                             WHERE status = ?
                               AND tenant_id NOT IN (
                                   SELECT tenant_id FROM job_queue
-                                  WHERE status IN (?, ?)
+                                  WHERE status = ?
                                   GROUP BY tenant_id
                                   HAVING COUNT(*) >= ?
                               )
@@ -382,7 +383,6 @@ class JobQueue:
                             datetime.now(UTC).isoformat(),
                             worker_id,
                             expires_at.isoformat(),
-                            JobStatus.PENDING.value,
                             JobStatus.PENDING.value,
                             JobStatus.RUNNING.value,
                             cap,
@@ -416,8 +416,10 @@ class JobQueue:
                 claimed.append(self._row_to_job(row, [d[0] for d in cursor.description]))
         return claimed
 
-    def complete(self, job_id: str, result: dict[str, Any]) -> bool:
-        """Mark a job completed and drop its payload. Returns False if unknown."""
+    def complete(
+        self, job_id: str, result: dict[str, Any], *, claim_started_at: str | None = None
+    ) -> bool:
+        """Complete a job and clear its payload. Reject stale claims."""
         now_dt = datetime.now(UTC)
         if self._use_postgres:
             from forensics.storage import get_storage
@@ -431,13 +433,15 @@ class JobQueue:
                         UPDATE job_queue
                         SET status = $1, completed_at = $2, result = $3, payload = $4,
                             error = NULL, claim_expires_at = NULL
-                        WHERE job_id = $5
+                        WHERE job_id = $5 AND ($6::timestamptz IS NULL
+                            OR (status = 'running' AND started_at = $6))
                         """,
                         JobStatus.COMPLETED.value,
                         now_dt,
                         json.dumps(result),
                         _CLEARED_PAYLOAD,
                         job_id,
+                        datetime.fromisoformat(claim_started_at) if claim_started_at else None,
                     )
                     return str(res).endswith(" 1")
 
@@ -449,7 +453,7 @@ class JobQueue:
                 UPDATE job_queue
                 SET status = ?, completed_at = ?, result = ?, payload = ?, error = NULL,
                     claim_expires_at = NULL
-                WHERE job_id = ?
+                WHERE job_id = ? AND (? IS NULL OR (status = 'running' AND started_at = ?))
                 """,
                 (
                     JobStatus.COMPLETED.value,
@@ -457,11 +461,13 @@ class JobQueue:
                     json.dumps(result),
                     _CLEARED_PAYLOAD,
                     job_id,
+                    claim_started_at,
+                    claim_started_at,
                 ),
             )
             return cursor.rowcount > 0
 
-    def fail(self, job_id: str, error: str) -> JobStatus:
+    def fail(self, job_id: str, error: str, *, claim_started_at: str | None = None) -> JobStatus:
         """Record a failure, requeueing while attempts remain.
 
         When `QUEUE_DEAD_LETTER_ENABLED` is true (default) and the job has
@@ -478,14 +484,19 @@ class JobQueue:
             storage: Any = get_storage()
 
             async def _pg_fail() -> JobStatus:
-                async with storage._conn() as conn:
+                async with storage._conn() as conn, conn.transaction():
                     row = await conn.fetchrow(
-                        "SELECT attempts, max_attempts, tenant_id, payload "
-                        "FROM job_queue WHERE job_id = $1",
+                        "SELECT attempts, max_attempts, tenant_id, payload, status, started_at "
+                        "FROM job_queue WHERE job_id = $1 FOR UPDATE",
                         job_id,
                     )
                     if row is None:
                         raise KeyError(f"Unknown job: {job_id}")
+                    if claim_started_at is not None and (
+                        row["status"] != JobStatus.RUNNING
+                        or _format_iso_dt(row["started_at"]) != claim_started_at
+                    ):
+                        return JobStatus(row["status"])
                     attempts, max_attempts = int(row["attempts"]), int(row["max_attempts"])
                     if attempts < max_attempts:
                         await conn.execute(
@@ -522,13 +533,19 @@ class JobQueue:
             return JobStatus(storage._run_coro(_pg_fail()))
 
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT attempts, max_attempts, tenant_id, payload FROM job_queue WHERE job_id = ?",
+                "SELECT attempts, max_attempts, tenant_id, payload, status, started_at "
+                "FROM job_queue WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(f"Unknown job: {job_id}")
 
+            if claim_started_at is not None and (
+                row[4] != JobStatus.RUNNING or row[5] != claim_started_at
+            ):
+                return JobStatus(row[4])
             attempts, max_attempts = int(row[0]), int(row[1])
             if attempts < max_attempts:
                 conn.execute(
@@ -886,7 +903,14 @@ class JobQueue:
             )
             return cursor.rowcount
 
-    def heartbeat(self, job_id: str, worker_id: str, stall_timeout: int = 300) -> bool:
+    def heartbeat(
+        self,
+        job_id: str,
+        worker_id: str,
+        stall_timeout: int = 300,
+        *,
+        claim_started_at: str | None = None,
+    ) -> bool:
         """Extend the claim expiration for a job being processed."""
         expires_at = datetime.now(UTC) + timedelta(seconds=stall_timeout)
         if self._use_postgres:
@@ -901,11 +925,13 @@ class JobQueue:
                         UPDATE job_queue
                         SET claim_expires_at = $1
                         WHERE job_id = $2 AND worker_id = $3 AND status = $4
+                          AND ($5::timestamptz IS NULL OR started_at = $5)
                         """,
                         expires_at,
                         job_id,
                         worker_id,
                         JobStatus.RUNNING.value,
+                        datetime.fromisoformat(claim_started_at) if claim_started_at else None,
                     )
                     return str(res).endswith(" 1")
 
@@ -916,13 +942,15 @@ class JobQueue:
                 """
                 UPDATE job_queue
                 SET claim_expires_at = ?
-                WHERE job_id = ? AND worker_id = ? AND status = ?
+                WHERE job_id = ? AND worker_id = ? AND status = ? AND (? IS NULL OR started_at = ?)
                 """,
                 (
                     expires_at.isoformat(),
                     job_id,
                     worker_id,
                     JobStatus.RUNNING.value,
+                    claim_started_at,
+                    claim_started_at,
                 ),
             )
             return cursor.rowcount > 0

@@ -799,3 +799,22 @@ def test_one_tenants_failed_run_does_not_stop_the_others(
     assert calls == ["acme", "globex"]
     assert alerts == [], "globex has no baseline, so it raises no regression alert"
     assert [r.run_id for r in storage.list_eval_runs(tenant_id="globex")] == ["globex_run"]
+
+
+def test_webhook_connects_to_validated_address_with_origin_tls_identity(
+    factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ipaddress
+
+    scheduler = factory(CRON, alert_webhook_url="https://hooks.example:8443/eval", dry_run="false")
+    address = ipaddress.ip_address("192.0.2.45")
+    monkeypatch.setattr(scheduler_module, "validate_webhook_url", lambda *a, **kw: [address])
+
+    async def capture(client: httpx.AsyncClient, request: httpx.Request) -> httpx.Response:
+        assert request.url.host == str(address)
+        assert request.headers["host"] == "hooks.example:8443"
+        assert request.extensions["sni_hostname"] == "hooks.example"
+        return httpx.Response(200, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", capture)
+    assert asyncio.run(scheduler.send_alert("eval_regression", {}))

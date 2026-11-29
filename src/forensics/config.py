@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -351,7 +351,7 @@ class Settings(BaseSettings):
         default=0,
         ge=0,
         description=(
-            "Max pending/running jobs per tenant a worker may claim. 0 = unlimited "
+            "Max concurrent running jobs per tenant a worker may claim. 0 = unlimited "
             "(current behaviour). A tenant at its cap is skipped so other tenants "
             "are not starved (QUEUE_MAX_INFLIGHT_PER_TENANT)"
         ),
@@ -670,26 +670,15 @@ def get_operational_settings() -> Settings:
     """
     try:
         return get_settings()
-    except Exception:
-
-        def _placeholder(mid: str, fam: str) -> ModelConfig:
-            return ModelConfig(
-                model_id=mid,
-                provider="nvidia",
-                family=fam,
-                price_in_per_1m=0.0,
-                price_out_per_1m=0.0,
-            )
-
-        return Settings(
-            _env_file=None,  # type: ignore[call-arg]
-            dry_run=True,
-            api_key=SecretStr("dry-run-operational"),
-            pipeline_model=_placeholder("operational/pipeline", "pipeline"),
-            pipeline_fallback_model=_placeholder("operational/fallback", "fallback"),
-            judge_model=_placeholder("operational/judge", "judge"),
-            cheap_model=_placeholder("operational/cheap", "cheap"),
-        )
+    except ValidationError:
+        # Supply the same flat fields that build_model_configs consumes. Keep
+        # loading operator settings (in particular auth and DB_PATH) from .env.
+        overrides: dict[str, Any] = {"dry_run": True}
+        for role in ("pipeline", "pipeline_fallback", "judge", "cheap"):
+            overrides[f"{role}_model_id"] = f"operational/{role}"
+            overrides[f"{role}_model_provider"] = "operational"
+            overrides[f"{role}_model_family"] = role
+        return Settings(**overrides)
 
 
 def reset_settings() -> None:
@@ -722,7 +711,7 @@ def _validate_pii_custom_patterns(settings: Settings) -> None:
 def _is_forbidden_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """True for an address that must never receive a server-issued webhook."""
     return (
-        address.is_private
+        not address.is_global
         or address.is_loopback
         or address.is_link_local
         or address.is_reserved

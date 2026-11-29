@@ -888,3 +888,18 @@ def test_create_key_cli_accepts_scopes(auth_on: None, state: tuple[Storage, Auth
         cli_app, ["auth", "create-key", "--tenant", tenant.tenant_id, "--scope", "sudo"]
     )
     assert invalid.exit_code == 1
+
+
+def test_key_creation_honors_configured_expiry_and_explicit_zero(
+    state: tuple[Storage, AuthManager], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, manager = state
+    tenant = manager.create_tenant("expiry")
+    monkeypatch.setenv("AUTH_KEY_TTL_DAYS", "3")
+    reset_settings()
+    key, _ = manager.create_api_key(tenant.tenant_id)
+    assert key.expires_at is not None
+    unlimited, _ = manager.create_api_key(tenant.tenant_id, ttl_days=0)
+    assert unlimited.expires_at is None
+    with pytest.raises(ValueError, match="scope"):
+        manager.create_api_key(tenant.tenant_id, scopes=[])

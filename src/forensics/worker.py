@@ -133,7 +133,6 @@ class PipelineWorker:
         # Injected by tests; `run()` builds one from a real LLM client otherwise.
         self._pipeline = pipeline
         self._running = False
-        self._current_jobs: dict[str, Job] = {}
 
     # --- lifecycle ---
 
@@ -165,19 +164,12 @@ class PipelineWorker:
         jobs = self.queue.dequeue(self.worker_id, self.concurrency, self.stall_timeout)
         if not jobs:
             return 0
-        # Track current jobs for heartbeat
-        for job in jobs:
-            self._current_jobs[job.job_id] = job
-        try:
-            await asyncio.gather(*(self._process_job(pipeline, job) for job in jobs))
-        finally:
-            for job in jobs:
-                self._current_jobs.pop(job.job_id, None)
+        await asyncio.gather(*(self._process_job(pipeline, job) for job in jobs))
         return len(jobs)
 
     async def _process_job(self, pipeline: Pipeline, job: Job) -> None:
         # Start heartbeat task
-        heartbeat_task = asyncio.create_task(self._heartbeat_loop(job.job_id))
+        heartbeat_task = asyncio.create_task(self._heartbeat_loop(job))
         try:
             try:
                 doc_id = job.payload["doc_id"]
@@ -204,7 +196,11 @@ class PipelineWorker:
             except Exception as error:
                 logger.exception("Job %s failed", job.job_id)
                 try:
-                    status = self.queue.fail(job.job_id, f"{type(error).__name__}: {error}")
+                    status = self.queue.fail(
+                        job.job_id,
+                        f"{type(error).__name__}: {error}",
+                        claim_started_at=job.started_at,
+                    )
                 except Exception:
                     # Bookkeeping must never take the worker down: the job stays
                     # `running` and the loop keeps serving other jobs.
@@ -213,20 +209,23 @@ class PipelineWorker:
                     logger.info("Job %s recorded as %s", job.job_id, status.value)
                 return
 
-            self.queue.complete(job.job_id, result)
+            self.queue.complete(job.job_id, result, claim_started_at=job.started_at)
         finally:
             heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task
 
-    async def _heartbeat_loop(self, job_id: str) -> None:
+    async def _heartbeat_loop(self, job: Job) -> None:
         """Periodically extend the claim expiration for a running job."""
         # Heartbeat at 1/3 of the stall timeout, so we have 2 intervals of grace
-        interval = max(self.stall_timeout / 3, 10)
+        interval = self.stall_timeout / 3
         try:
             while True:
                 await asyncio.sleep(interval)
-                self.queue.heartbeat(job_id, self.worker_id, self.stall_timeout)
+                if not self.queue.heartbeat(
+                    job.job_id, self.worker_id, self.stall_timeout, claim_started_at=job.started_at
+                ):
+                    return
         except asyncio.CancelledError:
             pass
 

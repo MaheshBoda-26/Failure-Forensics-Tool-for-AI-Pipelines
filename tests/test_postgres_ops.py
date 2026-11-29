@@ -16,7 +16,9 @@ import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import pytest
 
@@ -116,6 +118,30 @@ def test_pool_exhaustion_queues_and_succeeds(monkeypatch: pytest.MonkeyPatch) ->
         reset_settings()
 
 
+def test_concurrent_requests_share_a_new_rate_limit_bucket(
+    storage: PostgresStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forensics import rate_limit
+
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS_PER_MINUTE", "1")
+    monkeypatch.setenv("RATE_LIMIT_BURST", "1")
+    reset_settings()
+    monkeypatch.setattr(rate_limit, "get_storage", lambda: storage)
+    limiter = rate_limit.RateLimiter()
+    tenant_id = uuid4().hex
+    request_count = 8
+    ready = Barrier(request_count, timeout=10)
+
+    def consume() -> bool:
+        ready.wait()
+        allowed, _ = limiter.try_consume(tenant_id)
+        return allowed
+
+    with ThreadPoolExecutor(max_workers=request_count) as pool:
+        requests = [pool.submit(consume) for _ in range(request_count)]
+        assert sum(request.result() for request in requests) == 2
+
+
 # --- 2. Connection kill: next operation reconnects ---------------------------
 
 
@@ -135,7 +161,9 @@ def test_connection_kill_reconnects(storage: PostgresStorage) -> None:
 
         admin = await asyncpg.connect(PG_URL)
         try:
-            assert await admin.fetchval("SELECT pg_terminate_backend($1)", pid)
+            # Without a timeout PostgreSQL acknowledges signal delivery while the
+            # old connection can still be terminating when the pool acquires it.
+            assert await admin.fetchval("SELECT pg_terminate_backend($1, 5000)", pid)
         finally:
             await admin.close()
 

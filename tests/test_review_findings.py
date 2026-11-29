@@ -259,17 +259,22 @@ def test_cors_origins_are_never_a_wildcard() -> None:
 # ─── Backend: eval seeding, confirmation and tenant scoping ─────────────────
 
 
-def test_eval_run_does_not_seed_cases_from_a_passing_trace(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("value", ["__unobserved__", None])
+def test_eval_run_preserves_unreviewed_diagnoses(
+    value: str | None, tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`root_cause_step == "none"` is a pass, not a failure."""
+    """Starting a replay must preserve human review decisions."""
     storage = _storage(tmp_path)
     monkeypatch.setattr(api, "_storage", storage)
 
-    clean = _trace()
+    monkeypatch.setattr("forensics.eval_simple.get_storage", lambda: storage)
+
+    clean = _trace(
+        extraction={"entities": [{"entity_type": "org", "value": value}]} if value else None
+    )
     storage.save_trace(clean)
     diagnosis = analyze_trace(clean, DOC)
-    assert diagnosis.root_cause_step == "none"
+    assert (diagnosis.root_cause_step == "none") == (value is None)
     storage.create_diagnosis(diagnosis)
 
     result = asyncio.run(api.trigger_eval_run())

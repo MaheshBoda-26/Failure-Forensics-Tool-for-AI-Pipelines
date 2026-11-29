@@ -12,7 +12,7 @@ import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -115,7 +115,7 @@ _request_auth_cache: contextvars.ContextVar[tuple[str, APIKey | None, Tenant | N
 )
 
 
-async def get_current_tenant_from_request(request: Request) -> Tenant | APIKey | None:
+async def get_current_tenant_from_request(request: Request) -> Tenant | None:
     """Extract and validate the calling tenant from `request`, caching the result.
 
     Returns `None` when `AUTH_ENABLED=true` and the header is missing, the key
@@ -128,9 +128,6 @@ async def get_current_tenant_from_request(request: Request) -> Tenant | APIKey |
 
     auth_header = request.headers.get("Authorization")
     if not auth_header or not auth_header.startswith("Bearer "):
-        request.state.auth_status = "missing"
-        request.state.auth_key = None
-        request.state.auth_tenant = None
         _request_auth_cache.set(("missing", None, None))
         return None
 
@@ -138,23 +135,14 @@ async def get_current_tenant_from_request(request: Request) -> Tenant | APIKey |
     auth = get_auth()
     api_key = await asyncio.to_thread(auth.validate_api_key, raw_key)
     if api_key is None:
-        request.state.auth_status = "invalid"
-        request.state.auth_key = None
-        request.state.auth_tenant = None
         _request_auth_cache.set(("invalid", None, None))
         return None
 
     tenant = await asyncio.to_thread(auth.get_tenant, api_key.tenant_id)
     if tenant is None:
-        request.state.auth_status = "inactive"
-        request.state.auth_key = api_key
-        request.state.auth_tenant = None
         _request_auth_cache.set(("inactive", api_key, None))
         return None
 
-    request.state.auth_status = "ok"
-    request.state.auth_key = api_key
-    request.state.auth_tenant = tenant
     _request_auth_cache.set(("ok", api_key, tenant))
     return tenant
 
@@ -192,12 +180,12 @@ async def rate_limit_middleware(
         from forensics.rate_limit import get_rate_limiter
 
         limiter = get_rate_limiter()
-        success, retry_after = limiter.try_consume(tenant.tenant_id)
+        success, retry_after = await asyncio.to_thread(limiter.try_consume, tenant.tenant_id)
 
         if not success:
             from fastapi.responses import JSONResponse
 
-            bucket = limiter.get_bucket_state(tenant.tenant_id)
+            bucket = await asyncio.to_thread(limiter.get_bucket_state, tenant.tenant_id)
             cap = float(bucket["capacity"])
             tok = float(bucket["tokens"])
             refill_rate = float(bucket.get("refill_rate_per_sec") or 0.0)
@@ -217,7 +205,7 @@ async def rate_limit_middleware(
 
         response = await call_next(request)
         # Add rate limit headers
-        bucket = limiter.get_bucket_state(tenant.tenant_id)
+        bucket = await asyncio.to_thread(limiter.get_bucket_state, tenant.tenant_id)
         response.headers["X-RateLimit-Limit"] = str(int(bucket["capacity"]))
         response.headers["X-RateLimit-Remaining"] = str(int(bucket["tokens"]))
         return response
@@ -255,9 +243,7 @@ def get_auth() -> AuthManager:
     return _auth
 
 
-def get_current_tenant(
-    authorization: str | None = None, *, scope: str = "read", request: Request | None = None
-) -> Tenant:
+def get_current_tenant(authorization: str | None = None, *, scope: str = "read") -> Tenant:
     """Resolve the calling tenant from the `Authorization` header.
 
     With `AUTH_ENABLED=false` this is the shared default tenant and every request
@@ -275,27 +261,8 @@ def get_current_tenant(
     directly and a `Depends` default would leak a `Depends` object into those
     calls.
 
-    If `request` is provided and the middleware already validated the key, the
-    cached result is reused — one bcrypt + DB write per request instead of two.
+    Middleware caches the verified identity for the duration of this request.
     """
-    # Fast path 1: explicit request with middleware state
-    if (
-        request is not None
-        and hasattr(request.state, "auth_key")
-        and request.state.auth_key is not None
-    ):
-        key = request.state.auth_key
-        if not key.allows(scope):
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    f"API key is missing the '{scope}' scope "
-                    f"(has: {', '.join(key.scopes) or 'none'})"
-                ),
-            )
-        return cast(Tenant, request.state.auth_tenant)
-
-    # Fast path 2: middleware already validated the key in this request context
     cached = _request_auth_cache.get()
     if cached is not None:
         status, cached_key, cached_tenant = cached
@@ -564,7 +531,7 @@ def create_flag(
         trace_id=trace_id,
         user_id=request.user_id,
         note=request.note,
-        tenant_id=tenant.tenant_id,
+        tenant_id=trace.tenant_id,
     )
     return get_storage().create_flag(flag)
 
@@ -685,7 +652,7 @@ def confirm_diagnosis(
             trace_id=updated_diagnosis.trace_id,
             user_id="api_user",
             note="Auto-created on diagnosis confirm",
-            tenant_id=tenant.tenant_id,
+            tenant_id=updated_diagnosis.tenant_id,
         )
         storage.create_flag(flag)
         flags = [flag]
@@ -752,35 +719,7 @@ async def trigger_eval_run(
 
     tenant = get_current_tenant(authorization, scope="write")
     scope = tenant_scope(tenant)
-    storage = get_storage()
     create_eval_cases_from_confirmed_flags(scope)
-    cases = storage.list_eval_cases(limit=100, tenant_id=scope)
-    if not cases:
-        # Seed eval cases from diagnosed failure traces. A passing trace stores
-        # `root_cause_step="none"`, which is a non-empty string: the old
-        # truthiness check therefore treated every clean run as a failure and
-        # marked it confirmed, filling the suite with bogus cases.
-        traces = storage.list_traces(limit=20, tenant_id=scope)
-        for t in traces:
-            diag = storage.get_diagnosis_for_trace(t.trace_id, tenant_id=scope)
-            if not diag or (diag.override_step or diag.root_cause_step) in ("", "none"):
-                continue
-            # Don't stamp a second "Auto eval case" flag on a trace that a human
-            # already flagged, and attribute the flag to the trace's own tenant
-            # rather than to the caller's.
-            if storage.list_flags_for_trace(t.trace_id, tenant_id=scope):
-                pass
-            else:
-                flag = Flag(
-                    trace_id=t.trace_id,
-                    user_id="system",
-                    note="Auto eval case",
-                    tenant_id=t.tenant_id,
-                )
-                storage.create_flag(flag)
-            storage.update_diagnosis_confirmation(diag.diagnosis_id, True, tenant_id=scope)
-        create_eval_cases_from_confirmed_flags(scope)
-
     run = await run_eval(scope)
     if run:
         return {

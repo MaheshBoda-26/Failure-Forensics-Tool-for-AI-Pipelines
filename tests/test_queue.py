@@ -485,22 +485,16 @@ def test_tenant_at_inflight_cap_does_not_starve_other_tenant(
     monkeypatch.setenv("QUEUE_MAX_INFLIGHT_PER_TENANT", "2")
     reset_settings()
 
-    # Tenant A has two pending jobs (at its cap of 2).
-    queue.enqueue("tenant-a", _payload("doc-a1"))
-    queue.enqueue("tenant-a", _payload("doc-a2"))
-    # Tenant B has one pending job (under its cap of 2).
+    for i in range(3):
+        queue.enqueue("tenant-a", _payload(f"doc-a{i}"), priority=5)
     queue.enqueue("tenant-b", _payload("doc-b"))
 
-    # Claiming should return tenant B's job first (tenant A is at cap).
-    claimed = queue.dequeue("w1", concurrency=1)
-    assert len(claimed) == 1
-    assert claimed[0].tenant_id == "tenant-b"
-    assert claimed[0].payload["doc_id"] == "doc-b"
+    claimed = queue.dequeue("w1", concurrency=4)
+    assert [job.tenant_id for job in claimed] == ["tenant-a", "tenant-a", "tenant-b"]
+    assert queue.dequeue("w2") == []
 
-    # Claim again: tenant B's job is now running (count=1 < 2, but no more
-    # pending), tenant A still at cap (2 pending >= 2) -> nothing claimable.
-    claimed = queue.dequeue("w1", concurrency=1)
-    assert claimed == []
+    assert queue.complete(claimed[0].job_id, {})
+    assert [job.tenant_id for job in queue.dequeue("w2")] == ["tenant-a"]
 
 
 def test_inflight_cap_zero_is_unlimited(storage: Storage, queue: JobQueue) -> None:
@@ -829,6 +823,18 @@ def test_enqueue_validates_its_inputs(queue: JobQueue) -> None:
         queue.enqueue("", _payload())
     with pytest.raises(ValueError, match="max_attempts"):
         queue.enqueue("acme", _payload(), max_attempts=0)
+
+
+def test_expired_attempt_cannot_modify_a_reclaimed_job(queue: JobQueue) -> None:
+    job = queue.enqueue("acme", _payload())
+    (old,) = queue.dequeue("worker", stall_timeout=-1)
+    assert queue.reclaim_stalled_jobs() == 1
+    (current,) = queue.dequeue("worker")
+    assert old.started_at and old.started_at != current.started_at
+    assert not queue.complete(job.job_id, {}, claim_started_at=old.started_at)
+    assert not queue.heartbeat(job.job_id, "worker", claim_started_at=old.started_at)
+    assert queue.fail(job.job_id, "late", claim_started_at=old.started_at) is JobStatus.RUNNING
+    assert queue.complete(job.job_id, {}, claim_started_at=current.started_at)
 
 
 def test_complete_returns_false_for_an_unknown_job(queue: JobQueue) -> None:

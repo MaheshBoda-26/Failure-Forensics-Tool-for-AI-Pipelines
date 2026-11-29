@@ -570,3 +570,19 @@ def test_prices_configured_does_not_change_default_behaviour(
 
     assert settings.dry_run is True
     assert settings.prices_configured is False
+
+
+def test_operational_settings_without_model_config_use_dotenv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from forensics.config import get_operational_settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.delenv("PIPELINE_MODEL_ID", raising=False)
+    monkeypatch.delenv("AUTH_KEY_TTL_DAYS", raising=False)
+    (tmp_path / ".env").write_text("AUTH_KEY_TTL_DAYS=14\n")
+    reset_settings()
+    settings = get_operational_settings()
+    assert settings.auth_key_ttl_days == 14
+    assert settings.dry_run

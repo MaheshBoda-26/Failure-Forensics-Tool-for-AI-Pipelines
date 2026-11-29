@@ -45,12 +45,13 @@ def _tenant_component(tenant_id: str | None) -> str:
 
     Tenant ids are generated (`uuid4().hex[:12]`) or `default`, but the value can
     reach here from a database row, so it is validated with the same allowlist a
-    document id uses. An invalid value lands in the default tenant rather than
-    becoming a path component.
+    document id uses.
     """
-    if tenant_id and is_valid_doc_id(tenant_id):
-        return tenant_id
-    return DEFAULT_TENANT_ID
+    if tenant_id is None:
+        return DEFAULT_TENANT_ID
+    if not is_valid_doc_id(tenant_id):
+        raise ValueError("Invalid upload tenant identifier")
+    return tenant_id
 
 
 def documents_dir(kind: str = "dataset", tenant_id: str | None = None) -> Path:
@@ -79,7 +80,7 @@ def contained_path(path: Path, root: Path) -> Path | None:
     try:
         resolved = path.resolve()
         resolved_root = root.resolve()
-    except OSError:  # pragma: no cover - resolve() only raises on a path loop
+    except (OSError, RuntimeError):  # Python 3.12 reports symlink loops as RuntimeError
         return None
     return resolved if resolved.is_relative_to(resolved_root) else None
 
@@ -107,7 +108,7 @@ def read_document(doc_id: str, tenant_id: str | None = None) -> str | None:
     readable; a non-default tenant never falls back to it, because that is the
     path that leaked another tenant's text.
     """
-    if not is_valid_doc_id(doc_id):
+    if not is_valid_doc_id(doc_id) or (tenant_id is not None and not is_valid_doc_id(tenant_id)):
         return None
 
     roots: list[Path] = [documents_dir("dataset")]
@@ -142,7 +143,11 @@ def store_document(doc_id: str, text: str, tenant_id: str | None = None) -> Path
     lookup, so an upload cannot shadow a labelled fixture, and one tenant cannot
     overwrite another tenant's upload.
     """
-    if not is_valid_doc_id(doc_id) or not text:
+    if (
+        not is_valid_doc_id(doc_id)
+        or not text
+        or (tenant_id is not None and not is_valid_doc_id(tenant_id))
+    ):
         return None
 
     root = documents_dir("uploads", tenant_id)

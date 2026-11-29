@@ -348,15 +348,16 @@ class EvalScheduler:
     async def send_alert(self, alert_type: str, payload: dict[str, Any]) -> bool:
         """POST `payload` to the configured webhook. Returns whether it was sent."""
         url = self.settings.alert_webhook_url
-        if not url:
+        if not url or (self.settings.dry_run and self.transport is None):
             return False
 
         # Re-validate at request time. A name that resolved to a public address
         # at startup can resolve to 169.254.169.254 later (DNS rebinding), and
         # the stored setting is re-read on every run.
         try:
-            validated_ips = validate_webhook_url(
-                url,
+            validated_ips = await asyncio.to_thread(
+                validate_webhook_url,
+                str(httpx.URL(url)),
                 dry_run=self.settings.dry_run,
                 require_resolution=self.transport is None and not self.settings.dry_run,
             )
@@ -382,25 +383,29 @@ class EvalScheduler:
             ).hexdigest()
             headers["X-Signature"] = f"sha256={signature}"
 
-        # Disable redirects (`follow_redirects=False`) so a public webhook
-        # cannot 302-redirect the POST to a loopback or link-local metadata IP,
-        # and re-verify DNS resolution via an httpx request hook immediately
-        # before dispatching on the live network transport.
-        async def _verify_request_target(request: httpx.Request) -> None:
-            if self.transport is None and not self.settings.dry_run:
-                after_ips = validate_webhook_url(
-                    str(request.url), dry_run=False, require_resolution=True
-                )
-                if validated_ips and after_ips and not (set(validated_ips) & set(after_ips)):
-                    raise ValueError("DNS rebinding detected on ALERT_WEBHOOK_URL")
-
         async with httpx.AsyncClient(
             timeout=10,
             transport=self.transport,
             follow_redirects=False,
-            event_hooks={"request": [_verify_request_target]},
+            trust_env=False,
         ) as client:
-            response = await client.post(url, content=body, headers=headers)
+            request = client.build_request("POST", url, content=body, headers=headers)
+            if validated_ips and self.transport is None:
+                # Keep the original Host header and TLS identity while dialing an
+                # address that passed validation. A second DNS lookup at connect
+                # time could return a different destination.
+                origin = request.url
+                request.extensions["sni_hostname"] = origin.raw_host.decode("ascii")
+                for index, address in enumerate(validated_ips):
+                    request.url = origin.copy_with(host=str(address))
+                    try:
+                        response = await client.send(request)
+                        break
+                    except (httpx.ConnectError, httpx.ConnectTimeout):
+                        if index + 1 == len(validated_ips):
+                            raise
+            else:
+                response = await client.send(request)
             response.raise_for_status()
         return True
 

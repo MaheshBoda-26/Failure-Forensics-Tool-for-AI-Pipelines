@@ -26,12 +26,13 @@ from datetime import UTC, datetime, timedelta
 
 import bcrypt
 
+from forensics.config import get_operational_settings
 from forensics.models import API_KEY_SCOPES, DEFAULT_TENANT_ID, APIKey, Tenant
 from forensics.storage_base import StorageBase
 
 #: Bcrypt truncates at 72 bytes and raises on longer input in bcrypt >= 4.1.
 #: Our own keys are ~36 characters; this bound only ever rejects hostile input.
-_MAX_KEY_BYTES = 200
+_MAX_KEY_BYTES = 72
 
 #: Characters of key entropy retained for identification, on top of the
 #: configured prefix. Eight URL-safe characters is 48 bits of distinguishing
@@ -145,7 +146,13 @@ class AuthManager:
         if self.get_tenant(tenant_id, active_only=False) is None:
             raise ValueError(f"Unknown tenant: {tenant_id}")
 
-        requested = list(scopes) if scopes else ["*"]
+        if scopes == []:
+            raise ValueError("At least one API key scope is required")
+        requested = list(scopes) if scopes is not None else ["*"]
+        if ttl_days is None:
+            ttl_days = get_operational_settings().auth_key_ttl_days
+        if ttl_days < 0:
+            raise ValueError("Key TTL must be nonnegative")
         unknown = sorted(set(requested) - API_KEY_SCOPES)
         if unknown:
             raise ValueError(
@@ -154,9 +161,12 @@ class AuthManager:
             )
 
         raw_key = self.prefix + secrets.token_urlsafe(24)
-        key_hash = bcrypt.hashpw(raw_key.encode(), bcrypt.gensalt(self.rounds)).decode()
+        encoded = raw_key.encode()
+        if len(encoded) > _MAX_KEY_BYTES:
+            raise ValueError("AUTH_API_KEY_PREFIX must fit within 40 UTF-8 bytes")
+        key_hash = bcrypt.hashpw(encoded, bcrypt.gensalt(self.rounds)).decode()
         expires_at = None
-        if ttl_days is not None and ttl_days > 0:
+        if ttl_days > 0:
             expires_at = datetime.now(UTC) + timedelta(days=ttl_days)
         api_key = APIKey(
             key_id=secrets.token_hex(6),

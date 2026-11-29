@@ -776,7 +776,9 @@ def auth_list_tenants() -> None:
 def auth_create_key(
     tenant: str = typer.Option(..., "--tenant", help="tenant_id that will own the key"),
     name: str | None = typer.Option(None, "--name", help="Label, e.g. 'ci-cd'"),
-    ttl: int = typer.Option(0, "--ttl", help="Key TTL in days (0 = no expiry)"),
+    ttl: int | None = typer.Option(
+        None, "--ttl", min=0, help="Override AUTH_KEY_TTL_DAYS (0 = no expiry)"
+    ),
     scope: Annotated[
         list[str] | None,
         typer.Option(
@@ -793,7 +795,7 @@ def auth_create_key(
         requested = [part.strip() for chunk in scope for part in chunk.split(",") if part.strip()]
     try:
         api_key, plaintext = manager.create_api_key(
-            tenant, name=name, ttl_days=ttl if ttl > 0 else None, scopes=requested
+            tenant, name=name, ttl_days=ttl, scopes=requested
         )
     except ValueError as e:
         typer.secho(f"Error: {e}", fg=typer.colors.RED, err=True)

@@ -126,23 +126,22 @@ class RateLimiter:
             storage: Any = get_storage()
 
             async def _pg_consume() -> tuple[bool, float]:
-                now = time.time()
-                now_dt = datetime.fromtimestamp(now, tz=UTC)
                 async with storage._conn() as conn, conn.transaction():
+                    await conn.execute(
+                        "INSERT INTO rate_limit_buckets (tenant_id, tokens, last_refill) "
+                        "VALUES ($1, $2, clock_timestamp()) ON CONFLICT (tenant_id) DO NOTHING",
+                        tenant_id,
+                        capacity,
+                    )
                     row = await conn.fetchrow(
                         "SELECT tokens, last_refill FROM rate_limit_buckets "
                         "WHERE tenant_id = $1 FOR UPDATE",
                         tenant_id,
                     )
-                    if row is None:
-                        current_tokens, last_refill = capacity, now
-                    else:
-                        current_tokens = float(row["tokens"])
-                        last_refill = (
-                            row["last_refill"].timestamp()
-                            if isinstance(row["last_refill"], datetime)
-                            else float(row["last_refill"])
-                        )
+                    current_tokens = float(row["tokens"])
+                    last_refill = row["last_refill"].timestamp()
+                    now = max(time.time(), last_refill)
+                    now_dt = datetime.fromtimestamp(now, tz=UTC)
                     elapsed = max(0.0, now - last_refill)
                     current_tokens = min(capacity, current_tokens + elapsed * refill_rate)
                     if current_tokens >= tokens:
@@ -153,11 +152,8 @@ class RateLimiter:
                         retry_after = (tokens - current_tokens) / refill_rate
                     await conn.execute(
                         """
-                        INSERT INTO rate_limit_buckets (tenant_id, tokens, last_refill)
-                        VALUES ($1, $2, $3)
-                        ON CONFLICT(tenant_id) DO UPDATE SET
-                            tokens = EXCLUDED.tokens,
-                            last_refill = EXCLUDED.last_refill
+                        UPDATE rate_limit_buckets SET tokens = $2, last_refill = $3
+                        WHERE tenant_id = $1
                         """,
                         tenant_id,
                         current_tokens,
