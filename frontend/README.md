@@ -5,6 +5,8 @@ is served by FastAPI in production (`frontend/dist`).
 
 ## Quickstart
 
+From this directory, use the Node.js version in `.nvmrc` (run `nvm use` if you use nvm).
+
 ```bash
 # Install dependencies
 npm install

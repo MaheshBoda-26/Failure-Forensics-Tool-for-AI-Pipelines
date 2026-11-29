@@ -185,8 +185,8 @@ written through one `finalize_trace` path, after PII redaction if enabled.
 
 ## Quickstart
 
-**Requirements:** Python 3.12 (3.13 is not supported), Node.js 20.19+ or
-22.12+ for the frontend, and optionally an NVIDIA NIM API key.
+**Requirements:** Python 3.12, Node.js 22.23.1 for the frontend (see
+[frontend/.nvmrc](frontend/.nvmrc)), and optionally an NVIDIA NIM API key.
 
 ```bash
 make install                 # .venv, Python deps, frontend deps
