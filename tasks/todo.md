@@ -23,7 +23,7 @@
 ## Phase 5 — Verification & operations (~4 h + deploy) — limitations #16, #18
 - [x] 5.1 Live-model CI (weekly schedule, spend caps, artifact, job summary, docs)
 - [x] 5.2 PostgreSQL operational tests (pool sizing, reconnect, close idempotency, long txn)
-- [ ] 5.3 Hosted deploy & smoke (needs owner credentials — user action)
+- [x] 5.3 Hosted deploy and smoke passed on Render Free (see release review below).
 
 ## Phase 6 — Residual UI/UX gaps (~3 h)
 - [x] Empty-trace state panel in TraceDetailView
@@ -40,3 +40,18 @@
 - [ ] PHASE-BF-SUMMARY.md: append "Phase G — remaining limitations" section
 - [ ] Version bumps if behavior changed (Phase 3 does)
 - [ ] Doc-consistency pass
+
+## Render demo release
+
+- [x] Confirm the Render workspace, GitHub main revision, and Blueprint settings.
+- [x] Create and apply a Render Free Blueprint in dry-run mode. Wait for the deploy to finish.
+- [x] Run the hosted smoke script and verify the public URL, seeded traces, and eval-case creation.
+- [x] Run one synthetic document against NVIDIA NIM with configured pricing and save the trace.
+- [x] Record verification results and any remaining blockers.
+
+### Release review — 2026-11-29
+
+- [Public demo](https://failure-forensics-pxqi.onrender.com) is live on Render Free. The Blueprint reads `codex/render-free-demo` at `35cf363`, and the service built GitHub `main` at `72f0e33`. [Render deploy](https://dashboard.render.com/web/srv-dc65cp5g1s2s73f04vbg/deploys/dep-dc65cpdg1s2s73f04vug)
+- The hosted smoke script passed. The service loaded five historical traces at startup. The demo endpoint then saved 15 new traces, and eval run `85e30fc6315d` replayed one case successfully. The local transcript is `data/cache/render-release/hosted-smoke.log`.
+- Strict price validation passed before the separate NVIDIA NIM run of `invoice_001`. All four steps succeeded with 2,921 tokens and a $0.00136 application estimate. The local trace is `data/cache/live-nim-5Rxw3e/traces/858c7ec993b0.json`.
+- The public service reseeds on startup. Storage is ephemeral, and the first request after idle can take longer.
