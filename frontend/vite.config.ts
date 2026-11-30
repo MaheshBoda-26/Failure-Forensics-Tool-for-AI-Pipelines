@@ -11,6 +11,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/health": "http://127.0.0.1:8000",
+      "/runtime": "http://127.0.0.1:8000",
       "/traces": "http://127.0.0.1:8000",
       "/diagnoses": "http://127.0.0.1:8000",
       "/analytics": "http://127.0.0.1:8000",

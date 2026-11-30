@@ -16,6 +16,7 @@ interface TraceExplorerProps {
   onRunDocument: () => void;
   runBusy: boolean;
   detailOpen: boolean;
+  detailError?: string;
   onBack: () => void;
   onOpenGraph: () => void;
 }
@@ -33,6 +34,7 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
   onRunDocument,
   runBusy,
   detailOpen,
+  detailError,
   onBack,
   onOpenGraph,
 }) => {
@@ -59,7 +61,7 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
   }, [traces, query, filter]);
 
   return (
-    <div className={`explorer${detailOpen && selectedTrace ? " is-detail" : ""}`}>
+    <div className={`explorer${detailOpen ? " is-detail" : ""}`}>
       <div className="explorer__head">
         <div>
           <h1 className="page-title">Traces</h1>
@@ -181,7 +183,13 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
             />
           ) : (
             <div className="detail">
-              <Empty>{isLoading ? "Loading traces…" : "Select a trace to inspect it."}</Empty>
+              {detailOpen ? (
+                <Empty action={<button className="btn btn--sm" onClick={onBack}>Back to traces</button>}>
+                  {isLoading ? "Loading trace…" : detailError ?? "Loading trace…"}
+                </Empty>
+              ) : (
+                <Empty>{isLoading ? "Loading traces…" : "Select a trace to inspect it."}</Empty>
+              )}
             </div>
           )}
         </div>

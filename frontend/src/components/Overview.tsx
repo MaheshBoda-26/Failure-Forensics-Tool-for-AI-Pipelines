@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, FileText, Timer } from "lucide-react";
 import { api } from "../api/client";
 import type { Diagnosis, Trace } from "../api/types";
 import {
@@ -41,19 +41,24 @@ export const Overview: React.FC<OverviewProps> = ({
   const evidence = result?.evidence_chain?.slice(-1)[0];
   const failed = !!example && isFailedTrace(example);
 
+  const stages = STEP_ORDER.map((step) => example ? findSpan(example, step) : undefined);
+  const durations = stages.map((span) => Math.max(0, span?.latency_ms ?? 0));
+  const durationTotal = durations.reduce((sum, ms) => sum + ms, 0);
+
   return (
-    <div className="page">
+    <div className="page overview-page">
       <div className="page-head overview-intro">
         <div>
           <h1 className="page-title">Overview</h1>
         </div>
       </div>
 
-      <section className="section" aria-labelledby="example-title">
+      <section className="section trace-feature" aria-labelledby="example-title">
         <div className="section__head">
           <div>
-            <h2 className="section__title" id="example-title">{failed ? "Recorded failure" : "Recent trace"}</h2>
-            {example && <p className="section__hint">{example.document_id} · {relativeTime(example.created_at)}</p>}
+            <p className="feature-context">{failed ? "Recorded failure" : "Recent trace"}</p>
+            <h2 className="section__title" id="example-title">{example?.document_id ?? "No runs yet"}</h2>
+            {example && <p className="feature-meta"><Timer size={14} /> {formatMs(example.total_latency_ms)} <span>·</span> {relativeTime(example.created_at)}</p>}
           </div>
           {example && (
             <button className="btn" onClick={() => onInspect(example.trace_id)}>
@@ -65,19 +70,26 @@ export const Overview: React.FC<OverviewProps> = ({
         <div className="panel">
           {example ? (
             <>
-              <div className="chain" aria-label="Pipeline stages">
+              <div className="timing-chart" aria-label="Pipeline stages">
                 {STEP_ORDER.map((step, index) => {
-                  const span = findSpan(example, step);
+                  const span = stages[index];
+                  const start = durations.slice(0, index).reduce((sum, ms) => sum + ms, 0);
                   const isRoot = index === rootIndex;
                   const stageFailed = isRoot || span?.status === "failure";
                   const downstream = rootIndex >= 0 && index > rootIndex && !!span && !stageFailed;
                   const label = isRoot ? "First failure" : stageFailed ? "Failed" : !span ? "No data"
                     : downstream ? "Affected" : span.status === "degraded" ? "Degraded" : "Passed";
                   return (
-                    <div className={`chain-step${stageFailed ? " is-fail" : downstream ? " is-tainted" : !span ? " is-empty" : ""}`} key={step}>
-                      <div className="chain-rail" aria-hidden="true"><span className="chain-dot" /></div>
-                      <div className="chain-step__name">{stepLabel(step)}</div>
-                      <span className="chain-step__state">{label}</span>
+                    <div className={`timing-row${stageFailed ? " is-fail" : downstream ? " is-tainted" : !span ? " is-empty" : ""}`} key={step}>
+                      <span className="timing-label">{stepLabel(step)}</span>
+                      <span className="timing-track" aria-hidden="true">
+                        {span && <i style={{
+                          left: durationTotal ? `${100 * start / durationTotal}%` : "0%",
+                          width: durationTotal ? `${100 * durations[index] / durationTotal}%` : "0%",
+                        }} />}
+                      </span>
+                      <span className="timing-value">{span ? formatMs(span.latency_ms) : "—"}</span>
+                      <span className="timing-state">{label}</span>
                     </div>
                   );
                 })}
@@ -113,7 +125,7 @@ export const Overview: React.FC<OverviewProps> = ({
               const status = isFailedTrace(trace) ? "fail" : trace.status === "degraded" ? "warn" : "pass";
               return (
                 <button className="recent-row" key={trace.trace_id} onClick={() => onInspect(trace.trace_id)}>
-                  <span className="recent-row__doc">{trace.document_id}</span>
+                  <span className="recent-file"><FileText size={16} /><span className="recent-row__doc">{trace.document_id}</span></span>
                   <span className="recent-row__right">
                     <StatusPill tone={status}>{status === "fail" ? "Failure" : status === "warn" ? "Degraded" : "Passed"}</StatusPill>
                     <span className="recent-row__ms">{formatMs(trace.total_latency_ms)}</span>

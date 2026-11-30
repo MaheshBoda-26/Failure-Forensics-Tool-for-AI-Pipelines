@@ -1,0 +1,19 @@
+- generic [ref=f1e3]:
+  - banner [ref=f1e4]:
+    - button "Failure Forensics, overview" [ref=f1e5] [cursor=pointer]:
+      - generic [ref=f1e12]: Failure Forensics
+    - navigation "Main" [ref=f1e13]:
+      - button "Overview" [ref=f1e14] [cursor=pointer]
+      - button "Traces" [ref=f1e15] [cursor=pointer]
+      - button "Analytics" [ref=f1e16] [cursor=pointer]
+    - generic [ref=f1e17]:
+      - button "Run document" [ref=f1e18] [cursor=pointer]
+      - button "API key" [ref=f1e22] [cursor=pointer]
+  - main [ref=f1e26]:
+    - generic [ref=f1e28]:
+      - heading "Overview" [level=1] [ref=f1e31]
+      - region "No runs yet" [ref=f1e32]:
+        - generic [ref=f1e34]:
+          - paragraph [ref=f1e35]: Recent trace
+          - heading "No runs yet" [level=2] [ref=f1e36]
+        - paragraph [ref=f1e40]: Loading traces…

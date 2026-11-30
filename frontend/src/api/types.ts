@@ -181,6 +181,9 @@ export interface EvalRun {
   total_cases: number;
   passed_count: number;
   failed_count: number;
+  errored_count?: number;
+  error_code?: "eval_failed" | "interrupted" | null;
+  status?: "running" | "completed" | "completed_with_errors" | "failed" | "interrupted";
 }
 
 /**
@@ -189,11 +192,13 @@ export interface EvalRun {
  * when the suite is empty and no run was created.
  */
 export interface EvalRunSummary {
-  status: "ok" | "empty";
+  status: "ok" | "partial" | "failed" | "empty";
   run_id: string | null;
   total_cases: number;
   passed_count: number;
   failed_count: number;
+  errored_count?: number;
+  error_code?: EvalRun["error_code"];
   current_accuracy: number;
 }
 

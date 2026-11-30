@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, API_KEY_STORAGE } from "./api/client";
+import { api, API_KEY_STORAGE, HttpError } from "./api/client";
 import type {
   AnalyticsSnapshot,
   Diagnosis,
@@ -30,6 +30,20 @@ function tabFromHash(): NavTab {
   return "home";
 }
 
+function decodeTraceId(id: string): string {
+  try {
+    return decodeURIComponent(id);
+  } catch {
+    return id;
+  }
+}
+
+function isTransientPollError(error: unknown): boolean {
+  return error instanceof TypeError || (
+    error instanceof HttpError && (error.status === 408 || error.status === 429 || error.status >= 500)
+  );
+}
+
 export const App: React.FC = () => {
   const [session, setSession] = useState(0);
   useEffect(() => {
@@ -46,8 +60,12 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
   const refreshSequence = useRef(0);
   const [activeTab, setActiveTabState] = useState<NavTab>(() => tabFromHash());
   const [traces, setTraces] = useState<Trace[]>([]);
-  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
-  const selectedIdRef = useRef<string | null>(null);
+  const [requestedTraceId, setRequestedTraceId] = useState<string | null>(null);
+  const [directTrace, setDirectTrace] = useState<{
+    id: string;
+    trace: Trace | null;
+    error?: string;
+  } | null>(null);
   const [currentDiagnosis, setCurrentDiagnosis] = useState<Diagnosis | null>(null);
   const [analytics, setAnalytics] = useState<AnalyticsSnapshot | null>(null);
   const [evalRuns, setEvalRuns] = useState<EvalRun[]>([]);
@@ -63,10 +81,6 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
   const runBusy = isRunningDemo || isRunningDocument;
   const openRunner = () => setRunRequest((value) => value + 1);
 
-  useEffect(() => {
-    selectedIdRef.current = selectedTraceId;
-  }, [selectedTraceId]);
-
   const loadData = useCallback(async () => {
     const sequence = ++refreshSequence.current;
     setIsRefreshing(true);
@@ -79,24 +93,9 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
       ]);
 
       if (sequence !== refreshSequence.current) return;
-      const nextSelected = selectedIdRef.current;
-
       if (traceResult.status === "fulfilled") {
-        const list = traceResult.value;
-        setTraces(list);
+        setTraces(traceResult.value);
         setBackendOnline(true);
-        if (list.length === 0) {
-          setSelectedTraceId(null);
-        } else {
-          const withSpans = list.filter((trace) => (trace.spans?.length ?? 0) > 0);
-          const preferred =
-            withSpans.find((trace) => isFailedTrace(trace)) ??
-            withSpans[0] ??
-            list[0];
-          if (!nextSelected || !list.some((trace) => trace.trace_id === nextSelected)) {
-            setSelectedTraceId(preferred.trace_id);
-          }
-        }
         setLastUpdated(new Date());
       } else {
         setBackendOnline(false);
@@ -130,10 +129,7 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
       setTraceDetailOpen(segment === "traces" && !!id);
       if (segment === "traces") {
         setActiveTabState("explorer");
-        if (id) {
-          selectedIdRef.current = id;
-          setSelectedTraceId(id);
-        }
+        setRequestedTraceId(id ? decodeTraceId(id) : null);
       } else if (segment === "graph") {
         setActiveTabState("dag");
       } else if (segment === "analytics") {
@@ -149,6 +145,36 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
     }
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
+
+  const listedTrace = useMemo(() => {
+    if (requestedTraceId) return traces.find((trace) => trace.trace_id === requestedTraceId) ?? null;
+    const withSpans = traces.filter((trace) => (trace.spans?.length ?? 0) > 0);
+    return withSpans.find(isFailedTrace) ?? withSpans[0] ?? traces[0] ?? null;
+  }, [requestedTraceId, traces]);
+
+  useEffect(() => {
+    if (!requestedTraceId || listedTrace || isRefreshing) return;
+    const controller = new AbortController();
+    api.getTrace(requestedTraceId, controller.signal)
+      .then((trace) => {
+        if (!controller.signal.aborted) setDirectTrace({ id: requestedTraceId, trace });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        setDirectTrace({
+          id: requestedTraceId,
+          trace: null,
+          error: error instanceof HttpError && error.status === 404
+            ? "Trace not found."
+            : "Could not load this trace. Refresh to try again.",
+        });
+      });
+    return () => controller.abort();
+  }, [requestedTraceId, listedTrace, isRefreshing]);
+
+  const matchingLookup = directTrace?.id === requestedTraceId ? directTrace : null;
+  const selectedTrace = listedTrace ?? matchingLookup?.trace ?? null;
+  const selectedTraceId = selectedTrace?.trace_id ?? null;
 
   useEffect(() => {
     if (!selectedTraceId) {
@@ -172,23 +198,18 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
   const setActiveTab = (tab: NavTab) => {
     setActiveTabState(tab);
     setTraceDetailOpen(false);
+    if (tab === "explorer") setRequestedTraceId(null);
     if (window.location.hash !== HASHES[tab]) {
       window.location.hash = HASHES[tab];
     }
   };
 
-  const selectedTrace = useMemo(
-    () => traces.find((trace) => trace.trace_id === selectedTraceId) ?? null,
-    [traces, selectedTraceId],
-  );
-
   const selectedDiagnosis = currentDiagnosis?.trace_id === selectedTraceId ? currentDiagnosis : null;
 
   const selectTrace = (traceId: string) => {
-    selectedIdRef.current = traceId;
-    setSelectedTraceId(traceId);
+    setRequestedTraceId(traceId);
     setTraceDetailOpen(true);
-    const next = `#/traces/${traceId}`;
+    const next = `#/traces/${encodeURIComponent(traceId)}`;
     if (window.location.hash !== next) {
       window.location.hash = next;
     }
@@ -222,7 +243,11 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
       if (!resolvedTraceId && res.status === "queued" && res.job_id) {
         for (let attempt = 0; attempt < 20; attempt += 1) {
           await new Promise((resolve) => window.setTimeout(resolve, 500));
-          const job = await api.getJob(res.job_id);
+          const job = await api.getJob(res.job_id).catch((error: unknown) => {
+            if (isTransientPollError(error)) return null;
+            throw error;
+          });
+          if (!job) continue;
           if (job.status === "failed" || job.status === "dead") {
             throw new Error(job.error || `Job ${res.job_id} ${job.status}.`);
           }
@@ -234,10 +259,6 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
         if (!resolvedTraceId) {
           setRunNotice({ message: "Document queued. Refresh Traces to check for the result." });
         }
-      }
-      if (resolvedTraceId) {
-        selectedIdRef.current = resolvedTraceId;
-        setSelectedTraceId(resolvedTraceId);
       }
       await loadData();
       if (resolvedTraceId) {
@@ -297,6 +318,7 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
               onRunDocument={openRunner}
               runBusy={runBusy}
               detailOpen={traceDetailOpen}
+              detailError={matchingLookup?.error}
               onBack={() => setActiveTab("explorer")}
               onOpenGraph={() => setActiveTab("dag")}
             />

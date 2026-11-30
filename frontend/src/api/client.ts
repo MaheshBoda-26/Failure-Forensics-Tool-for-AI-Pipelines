@@ -33,6 +33,12 @@ function clearApiKey(): void {
 
 export { getApiKey, setApiKey, clearApiKey };
 
+export class HttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 async function apiFetch(url: string, options: RequestInit = {}): Promise<Response> {
   const apiKey = getApiKey();
   const headers = new Headers(options.headers);
@@ -44,11 +50,11 @@ async function apiFetch(url: string, options: RequestInit = {}): Promise<Respons
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (res.status === 401) {
-    throw new Error("Unauthorized: missing or invalid API key. Set your key in Settings and try again.");
+    throw new HttpError(401, "Unauthorized: missing or invalid API key. Set your key in Settings and try again.");
   }
   if (!res.ok) {
     const errorText = await res.text();
-    throw new Error(`API error ${res.status}: ${errorText || res.statusText}`);
+    throw new HttpError(res.status, `API error ${res.status}: ${errorText || res.statusText}`);
   }
   return res.json();
 }
@@ -64,8 +70,8 @@ export const api = {
     return handleResponse<Trace[]>(res);
   },
 
-  async getTrace(traceId: string): Promise<Trace> {
-    const res = await apiFetch(`${API_BASE}/traces/${encodeURIComponent(traceId)}`);
+  async getTrace(traceId: string, signal?: AbortSignal): Promise<Trace> {
+    const res = await apiFetch(`${API_BASE}/traces/${encodeURIComponent(traceId)}`, { signal });
     return handleResponse<Trace>(res);
   },
 

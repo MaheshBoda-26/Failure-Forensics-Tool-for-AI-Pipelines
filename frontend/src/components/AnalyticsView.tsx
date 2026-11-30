@@ -42,6 +42,10 @@ function titleCase(value: string): string {
   return value.replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
+function unevaluatedCases(count: number): string {
+  return count === 1 ? "1 case could not be evaluated." : `${count} cases could not be evaluated.`;
+}
+
 export function serializeAnalyticsCsv(analytics: AnalyticsSnapshot): string {
   const rows: string[] = [];
   const csvCell = (value: string | number): string => {
@@ -94,30 +98,33 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 }) => {
   const [isRunningEval, setIsRunningEval] = useState(false);
   const [evalNotice, setEvalNotice] = useState<string | null>(null);
-  const [evalResults, setEvalResults] = useState<EvalResult[]>([]);
+  const [loadedEvalResults, setLoadedEvalResults] = useState<{ runId: string; rows: EvalResult[] } | null>(null);
   const [benchmark, setBenchmark] = useState<FaultBenchmarkSummary | null>(null);
   const [isRunningBenchmark, setIsRunningBenchmark] = useState(false);
+  const latestRun = evalRuns[0];
+  const evalResults = loadedEvalResults?.runId === latestRun?.run_id ? loadedEvalResults?.rows ?? [] : [];
 
   const handleRunEval = async () => {
     try {
       setIsRunningEval(true);
+      setEvalNotice(null);
       const result = await api.triggerEvalRun();
-      if (!result.run_id) {
+      const errors = result.errored_count ?? 0;
+      const count = `${result.passed_count}/${result.total_cases} cases passed.`;
+      if (result.status === "failed") {
+        setEvalNotice(errors > 0 ? `The eval run failed. ${unevaluatedCases(errors)}` : "The eval run failed.");
+      } else if (!result.run_id) {
         setEvalNotice("No eval cases yet. Confirm a diagnosis to create one.");
-        setEvalResults([]);
-        await onRefreshAnalytics();
-        return;
+      } else if (result.status === "partial") {
+        setEvalNotice(`Eval run completed with errors: ${count} ${unevaluatedCases(errors)}`);
+      } else {
+        setEvalNotice(`Eval run completed: ${count}`);
       }
-      setEvalNotice(
-        `Eval run completed: ${result.passed_count}/${result.total_cases} cases passed.`,
-      );
       await onRefreshAnalytics();
-      setEvalResults(await api.getEvalResults(result.run_id));
     } catch (err: unknown) {
       setEvalNotice(`Could not run eval: ${(err as Error).message}`);
     } finally {
       setIsRunningEval(false);
-      window.setTimeout(() => setEvalNotice(null), 6000);
     }
   };
 
@@ -128,7 +135,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       setBenchmark(summary);
     } catch (err: unknown) {
       setEvalNotice(`Could not run fault benchmark: ${(err as Error).message}`);
-      window.setTimeout(() => setEvalNotice(null), 6000);
     } finally {
       setIsRunningBenchmark(false);
     }
@@ -150,16 +156,24 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   };
 
   useEffect(() => {
-    const latestRun = evalRuns[0];
-    if (!latestRun) {
-      setEvalResults([]);
-      return;
-    }
-    api
-      .getEvalResults(latestRun.run_id)
-      .then(setEvalResults)
-      .catch(() => setEvalResults([]));
-  }, [evalRuns]);
+    if (!evalNotice) return;
+    const timer = window.setTimeout(() => setEvalNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [evalNotice]);
+
+  useEffect(() => {
+    if (!latestRun) return;
+    let alive = true;
+    const runId = latestRun.run_id;
+    api.getEvalResults(runId)
+      .then((rows) => {
+        if (alive) setLoadedEvalResults({ runId, rows });
+      })
+      .catch(() => {
+        if (alive) setLoadedEvalResults({ runId, rows: [] });
+      });
+    return () => { alive = false; };
+  }, [latestRun]);
 
   useEffect(() => {
     let alive = true;
@@ -214,8 +228,18 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
   const maxCorrelation = Math.max(...failureCorrelation.map((item) => item.count), 0);
 
-  const latestRun = evalRuns[0] ?? null;
-  const regressions = latestRun ? latestRun.failed_count : "—";
+  const evalRunStatus = latestRun?.status;
+  const scoredRun = latestRun && (
+    !evalRunStatus || evalRunStatus === "completed" || evalRunStatus === "completed_with_errors"
+  );
+  const regressions = scoredRun ? latestRun.failed_count : "—";
+  const evalRunStatusMessage = {
+    running: "The latest eval run is in progress.",
+    failed: "The latest eval run failed.",
+    interrupted: "The latest eval run was interrupted.",
+    completed_with_errors: unevaluatedCases(latestRun?.errored_count ?? 0),
+    completed: undefined,
+  }[evalRunStatus ?? "completed"];
 
   const trendMax = Math.max(...costTrend.map((point) => point.cost_usd), 0.0001);
   const trendWidth = 560;
@@ -312,7 +336,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           label="Open regressions"
           value={regressions}
           hint={latestRun ? `run ${shortId(latestRun.run_id)}` : "no eval run yet"}
-          negative={!!latestRun && latestRun.failed_count > 0}
+          negative={typeof regressions === "number" && regressions > 0}
         />
       </div>
 
@@ -488,6 +512,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       <section className="section">
         <SectionHead
           title="Eval regressions"
+          hint={evalRunStatusMessage}
         />
         <div className="panel">
           {evalResults.length === 0 ? (
@@ -503,7 +528,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   </button>
                 }
               >
-                No eval results yet. Confirm a diagnosis to create a case.
+                {latestRun ? "No scored results for this run." : "No eval results yet. Confirm a diagnosis to create a case."}
               </Empty>
             </div>
           ) : (
@@ -521,19 +546,22 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {evalResults.map((result) => (
-                    <tr key={result.result_id}>
-                      <td className="mono">{shortId(result.case_id, 14)}</td>
-                      <td>{humanize(String(result.details?.category ?? "unknown"))}</td>
-                      <td>{stepLabel(result.step_name)}</td>
-                      <td className="num">{formatPct(result.score)}</td>
-                      <td>
-                        <StatusPill tone={result.fixed ? "pass" : "fail"}>
-                          {result.fixed ? "Fixed" : "Regression"}
-                        </StatusPill>
-                      </td>
-                    </tr>
-                  ))}
+                  {evalResults.map((result) => {
+                    const errored = typeof result.details?.error_code === "string";
+                    return (
+                      <tr key={result.result_id}>
+                        <td className="mono">{shortId(result.case_id, 14)}</td>
+                        <td>{errored ? "—" : humanize(String(result.details?.category ?? "unknown"))}</td>
+                        <td>{stepLabel(result.step_name)}</td>
+                        <td className="num">{errored ? "—" : formatPct(result.score)}</td>
+                        <td>
+                          <StatusPill tone={errored ? "warn" : result.fixed ? "pass" : "fail"}>
+                            {errored ? "Evaluation error" : result.fixed ? "Fixed" : "Regression"}
+                          </StatusPill>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
