@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
@@ -21,6 +22,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar, cast
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel
@@ -239,6 +241,10 @@ class SpendCapExceededError(LLMError):
         self.cap_type = cap_type
 
 
+class SpendLedgerError(LLMError):
+    """The durable spend ledger cannot be read, locked, or updated."""
+
+
 @dataclass
 class TokenUsage:
     """Token usage from an LLM response."""
@@ -361,19 +367,30 @@ class ResponseCache:
             pass  # Cache failures are non-fatal
 
 
+@dataclass
+class _RunSpend:
+    settled_usd: float = 0.0
+    reserved_usd: float = 0.0
+
+
+@dataclass
+class _SpendLedger:
+    settled_usd: float
+    reservations: dict[str, float]
+
+
+@dataclass
+class _RequestCharge:
+    cost_usd: float
+
+
 class SpendTracker:
-    """Tracks per-run and global spend, enforces caps.
+    """Track per-run spend and reserve shared budget before dispatch.
 
-    Two pieces of state with different scoping:
-
-    * **Per-run spend** lives in a `ContextVar`, so concurrent pipeline runs on
-      one client (an `asyncio.gather` batch, two requests in the API) each see
-      their own total. A shared attribute meant one run reset another's counter
-      and both runs' costs added up against a single per-run cap.
-    * **Global spend** is a file on disk, updated under a file lock with a
-      read-modify-write. Writing the in-memory total over the file lost every
-      concurrent update; loading the file only at `__init__` meant a long-lived
-      process never saw spend recorded by its peers.
+    The ledger is shared by processes on the same filesystem. Keep estimated
+    charges in a separate map until a response supplies actual token usage.
+    If a process exits mid-request, its reservation still counts against the
+    cap because the provider might have accepted or billed the request.
     """
 
     def __init__(
@@ -385,146 +402,205 @@ class SpendTracker:
         self.cap_per_run_usd = cap_per_run_usd
         self.cap_global_usd = cap_global_usd
         self.spend_file = spend_file or Path("data/spend.json")
-        self.spend_file.parent.mkdir(parents=True, exist_ok=True)
-        # A per-instance ContextVar: two trackers in one process must not share
-        # a run counter.
-        self._run_spend: contextvars.ContextVar[float] = contextvars.ContextVar(
-            f"spend_run_{id(self)}", default=0.0
+        self._run_spend: contextvars.ContextVar[_RunSpend | None] = contextvars.ContextVar(
+            f"spend_run_{id(self)}", default=None
         )
-        self._global_spend_usd = self._load_global_spend()
         self._lock = threading.Lock()
-        # Per-step attribution. `judge` is the tag the operator cares about:
-        # judge calls are optional and semantic, so their cost has to be
-        # separable from the pipeline's own spend.
         self._step_spend_usd: dict[str, float] = {}
 
-    def _load_global_spend(self) -> float:
-        if self.spend_file.exists():
-            try:
-                with open(self.spend_file) as f:
-                    data = json.load(f)
-                return float(data.get("global_spend_usd", 0.0))
-            except Exception:
-                return 0.0
-        return 0.0
+    @staticmethod
+    def _amount(value: object) -> float:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError("Spend amounts must be numbers")
+        amount = float(value)
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError("Spend amounts must be finite and nonnegative")
+        return amount
 
-    @contextlib.contextmanager
+    def _read_ledger(self) -> _SpendLedger:
+        try:
+            with self.spend_file.open(encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            return _SpendLedger(0.0, {})
+        except (OSError, ValueError) as exc:
+            raise SpendLedgerError("Could not read the spend ledger") from exc
+
+        try:
+            if not isinstance(data, dict) or not isinstance(
+                reservations := data.get("reservations", {}), dict
+            ):
+                raise ValueError("Invalid ledger shape")
+            return _SpendLedger(
+                self._amount(data["global_spend_usd"]),
+                {key: self._amount(value) for key, value in reservations.items()},
+            )
+        except (KeyError, ValueError, OverflowError) as exc:
+            raise SpendLedgerError("Invalid spend ledger contents") from exc
+
+    @contextmanager
     def _ledger_lock(self) -> Generator[None, None, None]:
-        """Exclusive advisory lock across threads *and* processes."""
-        lock_path = self.spend_file.with_name(f"{self.spend_file.name}.lock")
+        """Use an exclusive file lock, with no unlocked fallback."""
         try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-        except OSError:
-            yield
-            return
+            import fcntl
 
+            self.spend_file.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self.spend_file.with_name(f"{self.spend_file.name}.lock")
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except (ImportError, OSError) as exc:
+            raise SpendLedgerError("Could not open the spend ledger lock") from exc
         try:
             try:
-                import fcntl
-
                 fcntl.flock(fd, fcntl.LOCK_EX)
-            except (ImportError, OSError):
-                # No advisory locking (Windows, exotic filesystem): the thread
-                # lock in `check_and_add` still serializes this process.
-                pass
+            except OSError as exc:
+                raise SpendLedgerError("Could not acquire the spend ledger lock") from exc
             yield
         finally:
-            try:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except (ImportError, OSError):
-                pass
             os.close(fd)
 
-    def _write_global_spend(self, value: float) -> None:
-        """Atomically replace the ledger so a crash cannot truncate it."""
-        tmp_path = self.spend_file.with_name(f".{self.spend_file.name}.{os.getpid()}.tmp")
+    def _write_ledger(self, ledger: _SpendLedger) -> None:
+        # Write a new file and atomically replace the ledger while holding the
+        # separate lock file. Replacing the lock itself would split readers.
+        tmp_path: Path | None = None
         try:
-            tmp_path.write_text(json.dumps({"global_spend_usd": value}))
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=self.spend_file.parent,
+                prefix=f".{self.spend_file.name}.",
+                encoding="utf-8",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                json.dump(
+                    {
+                        "global_spend_usd": ledger.settled_usd,
+                        "reservations": ledger.reservations,
+                    },
+                    handle,
+                    allow_nan=False,
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp_path, self.spend_file)
-        except OSError:
-            tmp_path.unlink(missing_ok=True)
+        except (OSError, ValueError) as exc:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+            raise SpendLedgerError("Could not update the spend ledger") from exc
 
-    def begin_run(self) -> contextvars.Token[float]:
-        """Start a run in the current context and return a token for `end_run`."""
-        return self._run_spend.set(0.0)
+    def begin_run(self, initial_cost_usd: float = 0.0) -> contextvars.Token[_RunSpend | None]:
+        """Start a separate run. Its child tasks share the run's reservations."""
+        return self._run_spend.set(_RunSpend(self._amount(initial_cost_usd)))
 
-    def end_run(self, token: contextvars.Token[float]) -> None:
-        """Restore the previous run counter (nested runs stay independent)."""
+    def end_run(self, token: contextvars.Token[_RunSpend | None]) -> None:
+        """Restore the previous run counter."""
         self._run_spend.reset(token)
+
+    def _current_run(self) -> _RunSpend:
+        run = self._run_spend.get()
+        if run is None:
+            run = _RunSpend()
+            self._run_spend.set(run)
+        return run
 
     @property
     def run_spend_usd(self) -> float:
-        return self._run_spend.get()
+        run = self._run_spend.get()
+        return run.settled_usd if run is not None else 0.0
 
     @property
     def global_spend_usd(self) -> float:
-        return self._global_spend_usd
+        return self._read_ledger().settled_usd
 
     @property
     def step_spend_usd(self) -> dict[str, float]:
-        """Cost attributed to each tagged step (e.g. ``{"judge": 0.012}``)."""
+        """Cost attributed to each tagged step."""
         with self._lock:
             return dict(self._step_spend_usd)
 
-    def check_preflight(self, estimated_cost_usd: float) -> None:
-        """Refuse a call whose *worst case* would breach a cap, before sending it.
-
-        `check_and_add` can only report an overage after the provider has
-        already billed it. This is the other half: it does not record anything,
-        it answers "would this call fit?". The estimate is deliberately an upper
-        bound (input at the measured prompt length, output at `max_tokens`), so
-        it can refuse a call that would in fact have fit — the trade is one
-        false refusal against a request that can never be refunded.
-        """
-        if estimated_cost_usd <= 0:
-            return
-
-        run_total = self._run_spend.get() + estimated_cost_usd
-        with self._lock:
-            global_total = self._load_global_spend() + estimated_cost_usd
-
+    def _check_reservation(self, run: _RunSpend, ledger: _SpendLedger, estimate: float) -> None:
+        run_total = run.settled_usd + run.reserved_usd + estimate
+        global_total = ledger.settled_usd + sum(ledger.reservations.values()) + estimate
         if run_total > self.cap_per_run_usd:
-            msg = (
-                f"Pre-flight refused: estimated ${estimated_cost_usd:.4f} would put this run at "
+            message = (
+                f"Pre-flight refused: estimated ${estimate:.4f} would put this run at "
                 f"${run_total:.4f}, over the ${self.cap_per_run_usd:.2f} per-run cap"
             )
-            raise SpendCapExceededError(msg, "preflight_per_run")
+            raise SpendCapExceededError(message, "preflight_per_run")
         if global_total > self.cap_global_usd:
-            msg = (
-                f"Pre-flight refused: estimated ${estimated_cost_usd:.4f} would put global "
+            message = (
+                f"Pre-flight refused: estimated ${estimate:.4f} would put global "
                 f"spend at ${global_total:.4f}, over the ${self.cap_global_usd:.2f} global cap"
             )
-            raise SpendCapExceededError(msg, "preflight_global")
+            raise SpendCapExceededError(message, "preflight_global")
 
-    def check_and_add(self, cost_usd: float, step: str = "") -> None:
-        """Check caps and add cost. Raises SpendCapExceededError if exceeded.
+    def check_preflight(self, estimated_cost_usd: float) -> None:
+        """Check available budget. Use reserve when dispatching a request."""
+        estimate = self._amount(estimated_cost_usd)
+        run = self._run_spend.get() or _RunSpend()
+        with self._lock, self._ledger_lock():
+            self._check_reservation(run, self._read_ledger(), estimate)
 
-        The cost is recorded *before* the cap raises: the call that trips the
-        cap has already been made and paid for, so refusing to record it made
-        the global total under-report actual spend — exactly the number the cap
-        exists to protect.
+    @contextmanager
+    def reserve(
+        self, estimated_cost_usd: float, step: str = "", *, enforce: bool = True
+    ) -> Generator[_RequestCharge, None, None]:
+        """Reserve one request and settle it before another attempt.
+
+        The charge starts at the estimate for outcomes without verifiable
+        usage. Callers can record reported usage or zero for a known rejection.
         """
-        run_total = self._run_spend.get() + cost_usd
-        self._run_spend.set(run_total)
+        estimate = self._amount(estimated_cost_usd)
+        run = self._current_run()
+        reservation_id = uuid4().hex
+        with self._lock, self._ledger_lock():
+            ledger = self._read_ledger()
+            if enforce:
+                self._check_reservation(run, ledger, estimate)
+            ledger.reservations[reservation_id] = estimate
+            self._write_ledger(ledger)
+            run.reserved_usd += estimate
 
-        with self._lock:
-            if step:
-                self._step_spend_usd[step] = self._step_spend_usd.get(step, 0.0) + cost_usd
-            with self._ledger_lock():
-                # Re-read under the lock so a peer process's write since our
-                # last load is preserved instead of overwritten.
-                global_total = self._load_global_spend() + cost_usd
-                self._global_spend_usd = global_total
-                self._write_global_spend(global_total)
+        charge = _RequestCharge(estimate)
+        try:
+            yield charge
+        finally:
+            self._settle(run, charge.cost_usd, step, reservation_id)
+
+    def _settle(
+        self, run: _RunSpend, cost_usd: float, step: str, reservation_id: str | None = None
+    ) -> None:
+        cost = self._amount(cost_usd)
+        with self._lock, self._ledger_lock():
+            ledger = self._read_ledger()
+            reserved = 0.0
+            if reservation_id is not None:
+                try:
+                    reserved = ledger.reservations.pop(reservation_id)
+                except KeyError as exc:
+                    raise SpendLedgerError(
+                        "Could not find the request in the spend ledger"
+                    ) from exc
+            ledger.settled_usd += cost
+            self._write_ledger(ledger)
+            run.reserved_usd = max(0.0, run.reserved_usd - reserved)
+            run.settled_usd += cost
+            run_total = run.settled_usd
+            if step and cost:
+                self._step_spend_usd[step] = self._step_spend_usd.get(step, 0.0) + cost
 
         if run_total > self.cap_per_run_usd:
             msg = f"Per-run spend cap exceeded: ${run_total:.4f} > ${self.cap_per_run_usd:.2f}"
             raise SpendCapExceededError(msg, "per_run")
-        if global_total > self.cap_global_usd:
-            msg = f"Global spend cap exceeded: ${global_total:.4f} > ${self.cap_global_usd:.2f}"
+        if ledger.settled_usd > self.cap_global_usd:
+            msg = (
+                f"Global spend cap exceeded: ${ledger.settled_usd:.4f} > ${self.cap_global_usd:.2f}"
+            )
             raise SpendCapExceededError(msg, "global")
+
+    def check_and_add(self, cost_usd: float, step: str = "") -> None:
+        """Record a completed charge, then enforce the cumulative limits."""
+        self._settle(self._current_run(), cost_usd, step)
 
 
 # The offline fixture's ground truth, keyed by document id.
@@ -735,7 +811,8 @@ class NIMClient:
         if response_format:
             payload["response_format"] = response_format
 
-        self._preflight_spend(model_config, messages, int(payload["max_tokens"]))
+        estimate = self.estimate_call_cost(model_config, messages, int(payload["max_tokens"]))
+        enforce_preflight = get_settings().spend_preflight_enabled
 
         last_error: LLMError | None = None
 
@@ -746,65 +823,70 @@ class NIMClient:
                     delay = max(delay, last_error.retry_after or 0.0)
                 await asyncio.sleep(delay)
 
-            start = time.perf_counter()
-            try:
-                response = await client.post("/chat/completions", json=payload)
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as e:
-                last_error = TransportError(f"Network error talking to the NIM API: {e}")
-                continue
-            latency_ms = int((time.perf_counter() - start) * 1000)
+            with self.spend_tracker.reserve(estimate, step, enforce=enforce_preflight) as charge:
+                start = time.perf_counter()
+                try:
+                    response = await client.post("/chat/completions", json=payload)
+                except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as e:
+                    if isinstance(e, httpx.ConnectTimeout | httpx.ConnectError | httpx.PoolTimeout):
+                        charge.cost_usd = 0.0
+                    last_error = TransportError(f"Network error talking to the NIM API: {e}")
+                    continue
+                latency_ms = int((time.perf_counter() - start) * 1000)
 
-            if response.status_code == 401:
-                raise AuthError("Invalid API key", 401)
-            if response.status_code == 403:
-                raise AuthError("Forbidden - check API key permissions", 403)
-            if response.status_code == 404:
-                raise ModelNotFoundError(f"Model not found: {model_config.model_id}", 404)
-            if response.status_code == 429:
-                retry_after = None
-                if "retry-after" in response.headers:
-                    try:
-                        retry_after = float(response.headers["retry-after"])
-                    except ValueError:
-                        retry_after = None
-                last_error = RateLimitError("Rate limit exceeded", 429, retry_after)
-                continue
-            if 500 <= response.status_code < 600:
-                body = response.text
-                if _is_quota_exhausted(response.status_code, body):
-                    # Do not burn the remaining retry budget on a shared quota
-                    # that cannot refill within a backoff window.
-                    raise QuotaExhaustedError(
-                        f"NIM request quota exhausted ({response.status_code}): "
-                        f"{body.strip()[:200]}. This is a per-worker budget shared "
-                        f"across tenants; wait for it to refill or reduce the "
-                        f"number of requests."
+                if 400 <= response.status_code < 500 and response.status_code not in (408, 499):
+                    charge.cost_usd = 0.0
+                if response.status_code == 401:
+                    raise AuthError("Invalid API key", 401)
+                if response.status_code == 403:
+                    raise AuthError("Forbidden - check API key permissions", 403)
+                if response.status_code == 404:
+                    raise ModelNotFoundError(f"Model not found: {model_config.model_id}", 404)
+                if response.status_code == 429:
+                    retry_after = None
+                    if "retry-after" in response.headers:
+                        try:
+                            retry_after = float(response.headers["retry-after"])
+                        except ValueError:
+                            retry_after = None
+                    last_error = RateLimitError("Rate limit exceeded", 429, retry_after)
+                    continue
+                if 500 <= response.status_code < 600:
+                    body = response.text
+                    if _is_quota_exhausted(response.status_code, body):
+                        charge.cost_usd = 0.0
+                        # Do not burn the remaining retry budget on a shared quota
+                        # that cannot refill within a backoff window.
+                        raise QuotaExhaustedError(
+                            f"NIM request quota exhausted ({response.status_code}): "
+                            f"{body.strip()[:200]}. This is a per-worker budget shared "
+                            f"across tenants; wait for it to refill or reduce the "
+                            f"number of requests."
+                        )
+                    # Keep the body: NIM puts the actual cause there, and a bare
+                    # "Server error: 500" hides it (this masked a schema-compilation
+                    # failure that was reproducible and fixable).
+                    last_error = ServerError(
+                        f"Server error: {response.status_code} - {body.strip()[:300]}",
+                        response.status_code,
                     )
-                # Keep the body: NIM puts the actual cause there, and a bare
-                # "Server error: 500" hides it (this masked a schema-compilation
-                # failure that was reproducible and fixable).
-                last_error = ServerError(
-                    f"Server error: {response.status_code} - {body.strip()[:300]}",
-                    response.status_code,
-                )
-                continue
-            if response.status_code != 200:
-                msg = f"Request failed: {response.status_code} - {response.text}"
-                raise LLMError(msg, retryable=False, status_code=response.status_code)
+                    continue
+                if response.status_code != 200:
+                    msg = f"Request failed: {response.status_code} - {response.text}"
+                    raise LLMError(msg, retryable=False, status_code=response.status_code)
 
-            data: dict[str, Any] = response.json()
-            data["_latency_ms"] = latency_ms
+                data: dict[str, Any] = response.json()
+                data["_latency_ms"] = latency_ms
 
-            self._record_spend(model_config, data, step)
-            return data
+                charge.cost_usd = self._reported_cost(model_config, data, estimate)
+                return data
 
         assert last_error is not None  # loop only exits via continue/raise/return
         raise last_error
 
-    #: Characters per token used by the pre-flight estimate. English prose runs
-    #: ~4 chars/token for these models; the estimate rounds *up* on tokens, and
-    #: assumes the response uses the full `max_tokens` budget, so it errs high.
-    _CHARS_PER_TOKEN = 4
+    # Reserve one input token per UTF-8 byte and allow for chat framing.
+    # Actual provider tokenization and billing still determine settlement.
+    _CHAT_TOKEN_BUFFER = 16
 
     def estimate_call_cost(
         self,
@@ -812,39 +894,33 @@ class NIMClient:
         messages: list[dict[str, str]],
         max_tokens: int,
     ) -> float:
-        """Worst-case USD for one call: measured prompt + full output budget."""
-        chars = sum(len(str(message.get("content") or "")) for message in messages)
-        prompt_tokens = math.ceil(chars / self._CHARS_PER_TOKEN)
+        """Conservative price estimate for one call, including full output."""
+        prompt_tokens = self._CHAT_TOKEN_BUFFER + sum(
+            len(str(message.get("content") or "").encode("utf-8")) + self._CHAT_TOKEN_BUFFER
+            for message in messages
+        )
         cost_in = (prompt_tokens / 1_000_000) * model_config.price_in_per_1m
         cost_out = (max_tokens / 1_000_000) * model_config.price_out_per_1m
         return cost_in + cost_out
 
-    def _preflight_spend(
-        self,
-        model_config: ModelConfig,
-        messages: list[dict[str, str]],
-        max_tokens: int,
-    ) -> None:
-        """Ask the spend ledger whether this call fits, before paying for it."""
-        if not get_settings().spend_preflight_enabled:
-            return
-        self.spend_tracker.check_preflight(
-            self.estimate_call_cost(model_config, messages, max_tokens)
-        )
-
-    def _record_spend(
-        self, model_config: ModelConfig, data: dict[str, Any], step: str = ""
-    ) -> None:
-        """Account for a completed call and enforce the spend caps.
-
-        Called before the response is handed back so an over-budget call is
-        refused rather than silently absorbed.
-        """
-        content, _reasoning, reasoning_tokens = self._extract_content(data)
-        del content
-        usage = self._usage_from(data, reasoning_tokens)
-        cost = self._calculate_cost(model_config, usage)
-        self.spend_tracker.check_and_add(cost, step)
+    def _reported_cost(
+        self, model_config: ModelConfig, response: dict[str, Any], estimate: float
+    ) -> float:
+        """Use reported usage when available and retain estimates otherwise."""
+        usage = response.get("usage")
+        if not isinstance(usage, dict):
+            return estimate
+        counts = (usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        if any(type(count) is not int for count in counts):
+            return estimate
+        try:
+            reasoning_tokens = int(usage.get("reasoning_tokens", 0) or 0)
+            tokens = self._usage_from(response, reasoning_tokens)
+            if min(tokens.prompt_tokens, tokens.completion_tokens, tokens.reasoning_tokens) < 0:
+                return estimate
+            return self.spend_tracker._amount(self._calculate_cost(model_config, tokens))
+        except (TypeError, ValueError, OverflowError):
+            return estimate
 
     @staticmethod
     def _parse_tolerant(content: str, response_model: type[T]) -> T:
@@ -1329,13 +1405,13 @@ class LLMClient:
         await self.nim.close()
 
     @contextmanager
-    def run_spend(self) -> Generator[None, None, None]:
+    def run_spend(self, initial_cost_usd: float = 0.0) -> Generator[None, None, None]:
         """Track spend for exactly one pipeline run, in this context.
 
         The counter is task-local (a `ContextVar`) and restored on exit, so two
         runs sharing one client cannot reset or pool their per-run totals.
         """
-        token = self.nim.spend_tracker.begin_run()
+        token = self.nim.spend_tracker.begin_run(initial_cost_usd)
         try:
             yield
         finally:
@@ -1449,6 +1525,8 @@ class LLMClient:
         self,
         trace_data: dict[str, Any],
         document_text: str,
+        *,
+        prior_run_cost_usd: float | None = None,
     ) -> dict[str, Any]:
         """Call judge model for analysis (Phase 3).
 
@@ -1465,14 +1543,20 @@ class LLMClient:
         # them here made every judge reply fail validation.
         from forensics.models import JudgeVerdict
 
-        response = await self.nim.structured(
-            settings.judge_model,
-            prompt,
-            JudgeVerdict,
-            system=None,
-            prompt_version="judge-v2",
-            step="judge",
+        spend_scope = (
+            self.run_spend(prior_run_cost_usd)
+            if prior_run_cost_usd is not None
+            else contextlib.nullcontext()
         )
+        with spend_scope:
+            response = await self.nim.structured(
+                settings.judge_model,
+                prompt,
+                JudgeVerdict,
+                system=None,
+                prompt_version="judge-v2",
+                step="judge",
+            )
         # Cost is read from this response's own usage, not from the shared
         # `step_spend_usd` delta: that counter is global to the client, so two
         # concurrent judge calls (a worker batch) corrupted each other's delta.

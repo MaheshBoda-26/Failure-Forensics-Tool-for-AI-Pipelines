@@ -195,6 +195,8 @@ class Storage(StorageBase):
                     total_cases INTEGER DEFAULT 0,
                     passed_count INTEGER DEFAULT 0,
                     failed_count INTEGER DEFAULT 0,
+                    errored_count INTEGER NOT NULL DEFAULT 0,
+                    error_code TEXT,
                     tenant_id TEXT NOT NULL DEFAULT 'default'
                 )
             """
@@ -847,8 +849,8 @@ class Storage(StorageBase):
                 """
                 INSERT INTO eval_runs
                 (run_id, pipeline_version, prompt_versions, started_at, completed_at,
-                 total_cases, passed_count, failed_count, tenant_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 total_cases, passed_count, failed_count, tenant_id, errored_count, error_code)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     run.run_id,
@@ -860,6 +862,8 @@ class Storage(StorageBase):
                     run.passed_count,
                     run.failed_count,
                     run.tenant_id,
+                    run.errored_count,
+                    run.error_code,
                 ),
             )
         return run
@@ -872,6 +876,9 @@ class Storage(StorageBase):
         failed_count: int | None = None,
         total_cases: int | None = None,
         tenant_id: str | None = None,
+        *,
+        errored_count: int | None = None,
+        error_code: str | None = None,
     ) -> None:
         """Update eval run completion status."""
         if completed_at is None:
@@ -883,8 +890,8 @@ class Storage(StorageBase):
         )
 
         with self._conn() as conn:
-            updates = ["completed_at = ?"]
-            params: list[Any] = [completed_iso]
+            updates = ["completed_at = ?", "error_code = ?"]
+            params: list[Any] = [completed_iso, error_code]
             if total_cases is not None:
                 updates.append("total_cases = ?")
                 params.append(total_cases)
@@ -894,6 +901,9 @@ class Storage(StorageBase):
             if failed_count is not None:
                 updates.append("failed_count = ?")
                 params.append(failed_count)
+            if errored_count is not None:
+                updates.append("errored_count = ?")
+                params.append(errored_count)
             where = "WHERE run_id = ?"
             params.append(run_id)
             if tenant_id is not None:

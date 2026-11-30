@@ -115,7 +115,7 @@ jobs:
       PIPELINE_FALLBACK_MODEL_PRICE_IN: ${{ vars.NIM_PIPELINE_PRICE_IN }}
       PIPELINE_FALLBACK_MODEL_PRICE_OUT: ${{ vars.NIM_PIPELINE_PRICE_OUT }}
       SPEND_CAP_PER_RUN_USD: "0.05"
-      SPEND_CAP_GLOBAL_USD: "0.20"
+      SPEND_CAP_GLOBAL_USD: "0.05"
     steps:
       - uses: actions/checkout@v4
 

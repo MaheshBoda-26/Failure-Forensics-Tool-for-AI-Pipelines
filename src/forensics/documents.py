@@ -18,13 +18,15 @@ dataset first (labelled fixtures win) and then the upload directory.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
-from forensics.config import get_settings
+from forensics.config import get_operational_settings, get_settings
 from forensics.models import DEFAULT_TENANT_ID, Trace
 
 #: Allowlist for a document id. Deliberately excludes `.`, `/`, `\`, and any
@@ -134,6 +136,54 @@ def has_dataset_document(doc_id: str) -> bool:
     return path is not None and path.is_file()
 
 
+def read_dataset_document(doc_id: str) -> str | None:
+    """Read the configured fixture without consulting tenant uploads."""
+    path = safe_document_path(doc_id)
+    if path is None:
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+
+
+def _revision_path(doc_id: str, revision_id: str, tenant_id: str) -> Path | None:
+    if (
+        not is_valid_doc_id(doc_id)
+        or not is_valid_doc_id(tenant_id)
+        or not isinstance(revision_id, str)
+        or re.fullmatch(r"[0-9a-f]{32}", revision_id) is None
+    ):
+        return None
+    root = get_operational_settings().data_dir / "document-revisions" / tenant_id
+    return contained_path(root / doc_id / f"{revision_id}.txt", root)
+
+
+def persist_document_revision(doc_id: str, text: str, tenant_id: str) -> str | None:
+    """Save an immutable, tenant-scoped copy using the configured PII policy."""
+    from forensics.pii import create_redactor_from_settings
+
+    revision_id = uuid4().hex
+    target = _revision_path(doc_id, revision_id, tenant_id)
+    if target is None or not text:
+        return None
+    redactor = create_redactor_from_settings(get_operational_settings())
+    if redactor.enabled:
+        text, _ = redactor.redact(text)
+    return revision_id if _write_document_file(target, text) else None
+
+
+def read_document_revision(doc_id: str, revision_id: str, tenant_id: str) -> str | None:
+    """Load one exact revision. A missing revision has no mutable-file fallback."""
+    target = _revision_path(doc_id, revision_id, tenant_id)
+    if target is None:
+        return None
+    try:
+        return target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+
+
 def store_document(doc_id: str, text: str, tenant_id: str | None = None) -> Path | None:
     """Persist an uploaded document in the owning tenant's directory.
 
@@ -151,24 +201,26 @@ def store_document(doc_id: str, text: str, tenant_id: str | None = None) -> Path
         return None
 
     root = documents_dir("uploads", tenant_id)
-    root.mkdir(parents=True, exist_ok=True)
     target = contained_path(root / f"{doc_id}.txt", root)
-    if target is None:
-        return None
+    return target if target is not None and _write_document_file(target, text) else None
 
+
+def _write_document_file(target: Path, text: str) -> bool:
     tmp_path: Path | None = None
     try:
+        target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
-            mode="w", dir=root, prefix=f".{doc_id}.", suffix=".tmp", delete=False
+            mode="w", encoding="utf-8", dir=target.parent, suffix=".tmp", delete=False
         ) as tmp:
             tmp_path = Path(tmp.name)
             tmp.write(text)
         os.replace(tmp_path, target)
-    except OSError:
+    except (OSError, UnicodeError):
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        return None
-    return target
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        return False
+    return True
 
 
 def document_text_from_trace(trace: Trace) -> str:
@@ -194,12 +246,14 @@ def document_text_from_trace(trace: Trace) -> str:
 
 
 def resolve_document_text(trace: Trace) -> str:
-    """Best available source text for `trace`: file first, intake span second.
-
-    The lookup is scoped to the trace's own tenant, so a trace is never
-    evaluated against another tenant's document with the same id.
-    """
-    return read_document(trace.document_id, trace.tenant_id) or document_text_from_trace(trace)
+    """Resolve the exact revision or captured intake of this trace."""
+    captured = document_text_from_trace(trace)
+    if trace.document_revision_id is not None:
+        revision = read_document_revision(
+            trace.document_id, trace.document_revision_id, trace.tenant_id
+        )
+        return revision or captured
+    return captured or read_document(trace.document_id, trace.tenant_id) or ""
 
 
 __all__ = [
@@ -210,7 +264,10 @@ __all__ = [
     "documents_dir",
     "has_dataset_document",
     "is_valid_doc_id",
+    "persist_document_revision",
+    "read_dataset_document",
     "read_document",
+    "read_document_revision",
     "resolve_document_text",
     "safe_document_path",
     "store_document",

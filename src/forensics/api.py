@@ -21,14 +21,14 @@ from pydantic import BaseModel, Field
 
 from forensics.analyzer_simple import analyze_trace
 from forensics.auth import AuthManager
-from forensics.config import get_settings
+from forensics.config import get_settings, validate_startup
 from forensics.documents import (
     DOC_ID_REGEX,
-    has_dataset_document,
-    read_document,
+    persist_document_revision,
+    read_dataset_document,
     resolve_document_text,
-    store_document,
 )
+from forensics.ingress import RequestLimitsMiddleware
 from forensics.models import (
     DEFAULT_TENANT_ID,
     AnalyticsSnapshot,
@@ -54,12 +54,13 @@ from forensics.storage_base import StorageBase
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Start-up and shutdown work that must not happen at import time.
 
-    Loads custom check plugins so a bad CHECK_PLUGINS fails fast, and starts the
-    scheduled eval when one is configured (a no-op otherwise).
+    Validates configuration, loads custom check plugins, and starts scheduled
+    eval when configured.
     """
     from forensics.checks import load_plugins_from_config
     from forensics.scheduler import get_scheduler
 
+    validate_startup()
     load_plugins_from_config(get_settings().check_plugins)
     scheduler = get_scheduler(get_storage())
     scheduler.start()
@@ -90,15 +91,6 @@ try:
 except Exception:
     # `tests/test_imports.py` imports this module without a full environment.
     _CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:8000"]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_CORS_ORIGINS,
-    allow_credentials="*" not in _CORS_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 
 _storage: StorageBase | None = None
 _auth: AuthManager | None = None
@@ -211,6 +203,16 @@ async def rate_limit_middleware(
         return response
     finally:
         _request_auth_cache.reset(token)
+
+
+app.add_middleware(RequestLimitsMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials="*" not in _CORS_ORIGINS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def get_storage() -> StorageBase:
@@ -360,7 +362,7 @@ class PipelineRunRequest(BaseModel):
     doc_id: str = Field(..., min_length=1, pattern=DOC_ID_REGEX)
     doc_text: str = Field(..., min_length=1, max_length=1_000_000)
     expected_type: DocumentType | None = None
-    priority: int = Field(default=0, description="Higher runs first")
+    priority: int = Field(default=0, ge=-(2**31), le=2**31 - 1, description="Higher runs first")
 
 
 class PipelineRunResponse(BaseModel):
@@ -371,6 +373,49 @@ class PipelineRunResponse(BaseModel):
     diagnosis_id: str | None = None
     root_cause_step: str | None = None
     job_id: str | None = None
+
+
+class PublicJobStatus(BaseModel):
+    """Queue metadata that callers can use to poll a job."""
+
+    job_id: str
+    tenant_id: str
+    status: JobStatus
+    priority: int
+    created_at: str
+    started_at: str | None
+    completed_at: str | None
+    attempts: int
+    max_attempts: int
+    result: dict[str, str] | None
+    error: str | None
+
+    @classmethod
+    def from_job(cls, job: Job) -> "PublicJobStatus":
+        result = None
+        if job.status is JobStatus.COMPLETED and job.result is not None:
+            result = {
+                key: job.result[key]
+                for key in ("trace_id", "diagnosis_id", "root_cause_step", "status")
+                if isinstance(job.result.get(key), str)
+            }
+        return cls(
+            job_id=job.job_id,
+            tenant_id=job.tenant_id,
+            status=job.status,
+            priority=job.priority,
+            created_at=job.created_at,
+            started_at=job.started_at,
+            completed_at=job.completed_at,
+            attempts=job.attempts,
+            max_attempts=job.max_attempts,
+            result=result,
+            error=(
+                "Document processing failed."
+                if job.status in (JobStatus.FAILED, JobStatus.DEAD)
+                else None
+            ),
+        )
 
 
 @app.get("/health")
@@ -722,15 +767,20 @@ async def trigger_eval_run(
     create_eval_cases_from_confirmed_flags(scope)
     run = await run_eval(scope)
     if run:
+        status = {
+            "completed": "ok",
+            "completed_with_errors": "partial",
+        }.get(run.status, "failed")
+        scored_cases = run.passed_count + run.failed_count
         return {
-            "status": "ok",
+            "status": status,
             "run_id": run.run_id,
             "total_cases": run.total_cases,
             "passed_count": run.passed_count,
             "failed_count": run.failed_count,
-            "current_accuracy": (
-                (run.passed_count / run.total_cases) if run.total_cases > 0 else 0.0
-            ),
+            "errored_count": run.errored_count,
+            "error_code": run.error_code,
+            "current_accuracy": run.passed_count / scored_cases if scored_cases else 0.0,
         }
     # No run was created. `run_id` is null rather than a placeholder: the client
     # used to follow the invented id to `/eval/runs/.../results` and surface a
@@ -776,15 +826,21 @@ async def trigger_pipeline_demo(
             # Validated, contained lookup: labels.json is trusted, but the same
             # helper keeps this path from disagreeing with the request path
             # about what a safe document id is.
-            doc_text = read_document(doc_id, tenant.tenant_id)
+            doc_text = read_dataset_document(doc_id)
             if not doc_text:
                 continue
+            revision_id = await asyncio.to_thread(
+                persist_document_revision, doc_id, doc_text, tenant.tenant_id
+            )
+            if revision_id is None:
+                raise HTTPException(status_code=503, detail="Document could not be saved")
             document = Document(content=doc_text)
             # Traces written by this endpoint belong to the calling tenant, so a
             # run triggered by tenant A is not listed for tenant B.
             with trace_context(document_id=doc_id, tenant_id=tenant.tenant_id) as ctx:
                 await pipeline.run(document, document_id=doc_id)
                 if ctx.trace:
+                    ctx.trace.document_revision_id = revision_id
                     # Diagnose before persisting: `save_trace` redacts the trace
                     # in place, and grounding a redacted entity always fails.
                     expected_type = doc_info.get("doc_type")
@@ -816,42 +872,26 @@ async def run_pipeline(
     """
     tenant = get_current_tenant(authorization, scope="write")
     expected_type = request.expected_type.value if request.expected_type else None
+    settings = get_settings()
+    revision_id = await asyncio.to_thread(
+        persist_document_revision, request.doc_id, request.doc_text, tenant.tenant_id
+    )
+    if revision_id is None:
+        raise HTTPException(status_code=503, detail="Document could not be saved")
 
-    if get_settings().queue_enabled:
-        if get_settings().queue_payload_mode == "reference":
-            # Reference mode: the job carries only {doc_id, expected_type}. The
-            # worker resolves the text via read_document at claim time, so the
-            # document must already be resolvable. Persist an upload so it is,
-            # then fail synchronously at enqueue time if nothing resolves — the
-            # caller learns immediately instead of when a worker claims the job.
-            if not has_dataset_document(request.doc_id):
-                from forensics.pii import create_redactor_from_settings
-
-                persisted_text = request.doc_text
-                redactor = create_redactor_from_settings()
-                if redactor.enabled:
-                    persisted_text, _ = redactor.redact(persisted_text)
-                store_document(request.doc_id, persisted_text, tenant.tenant_id)
-            if not read_document(request.doc_id, tenant.tenant_id):
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"Document {request.doc_id!r} is not resolvable: it is not "
-                        f"in the dataset and could not be persisted. Queue payload "
-                        f"mode is 'reference', so the worker cannot reconstruct it."
-                    ),
-                )
-            payload = {"doc_id": request.doc_id, "expected_type": expected_type}
-        else:
-            payload = {
-                "doc_id": request.doc_id,
-                "doc_text": request.doc_text,
-                "expected_type": expected_type,
-            }
+    if settings.queue_enabled:
+        payload = {
+            "doc_id": request.doc_id,
+            "document_revision_id": revision_id,
+            "expected_type": expected_type,
+        }
+        if settings.queue_payload_mode == "inline":
+            payload["doc_text"] = request.doc_text
         job = get_queue().enqueue(
             tenant.tenant_id,
             payload,
             priority=request.priority,
+            max_attempts=settings.queue_max_attempts,
         )
         response.status_code = 202
         return PipelineRunResponse(status="queued", job_id=job.job_id)
@@ -868,6 +908,7 @@ async def run_pipeline(
             doc_text=request.doc_text,
             expected_type=expected_type,
             tenant_id=tenant.tenant_id,
+            document_revision_id=revision_id,
         )
     return PipelineRunResponse(
         status="completed",
@@ -877,25 +918,26 @@ async def run_pipeline(
     )
 
 
-@app.get("/jobs", response_model=list[Job])
+@app.get("/jobs", response_model=list[PublicJobStatus])
 def list_jobs(
     status: JobStatus | None = None,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     authorization: Annotated[str | None, Header()] = None,
-) -> list[Job]:
+) -> list[PublicJobStatus]:
     """List queued jobs, newest first."""
     tenant = get_current_tenant(authorization)
-    return get_queue().list_jobs(tenant_id=tenant_scope(tenant), status=status, limit=limit)
+    jobs = get_queue().list_jobs(tenant_id=tenant_scope(tenant), status=status, limit=limit)
+    return [PublicJobStatus.from_job(job) for job in jobs]
 
 
-@app.get("/jobs/{job_id}", response_model=Job)
-def get_job(job_id: str, authorization: Annotated[str | None, Header()] = None) -> Job:
+@app.get("/jobs/{job_id}", response_model=PublicJobStatus)
+def get_job(job_id: str, authorization: Annotated[str | None, Header()] = None) -> PublicJobStatus:
     """Fetch one job. Another tenant's job is indistinguishable from a missing one."""
     tenant = get_current_tenant(authorization)
     job = get_queue().get_job(job_id, tenant_id=tenant_scope(tenant))
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    return job
+    return PublicJobStatus.from_job(job)
 
 
 @app.get("/queue/stats")

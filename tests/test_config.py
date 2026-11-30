@@ -578,6 +578,7 @@ def test_operational_settings_without_model_config_use_dotenv(
     from forensics.config import get_operational_settings
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(Settings.model_config, "env_file", ".env")
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
     monkeypatch.delenv("PIPELINE_MODEL_ID", raising=False)
     monkeypatch.delenv("AUTH_KEY_TTL_DAYS", raising=False)

@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, computed_field, field_validator
 
 
 def _utc_now() -> datetime:
@@ -230,6 +230,7 @@ class Trace(VersionedModel, TenantScoped):
 
     trace_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
     document_id: str
+    document_revision_id: str | None = None
     spans: list[Span] = Field(default_factory=list)
     final_output: PipelineOutput | None = None
     status: TraceStatus = TraceStatus.SUCCESS
@@ -355,6 +356,21 @@ class EvalRun(TenantScoped):
     total_cases: int = 0
     passed_count: int = 0
     failed_count: int = 0
+    errored_count: int = Field(default=0, ge=0)
+    error_code: Literal["eval_failed", "interrupted"] | None = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def status(
+        self,
+    ) -> Literal["running", "completed", "completed_with_errors", "failed", "interrupted"]:
+        if self.error_code == "interrupted":
+            return "interrupted"
+        if self.error_code:
+            return "failed"
+        if self.completed_at is None:
+            return "running"
+        return "completed_with_errors" if self.errored_count else "completed"
 
 
 class EvalResult(TenantScoped):

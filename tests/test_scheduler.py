@@ -709,6 +709,7 @@ def test_scheduled_eval_runs_once_per_tenant_and_compares_per_tenant(
             run_id="acme_prev",
             pipeline_version="0.1.0",
             prompt_versions={},
+            completed_at=datetime.now(UTC),
             total_cases=10,
             passed_count=9,
             failed_count=1,

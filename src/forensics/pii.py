@@ -9,7 +9,10 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from forensics.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -246,11 +249,11 @@ def parse_custom_patterns(raw: str) -> list[dict[str, str]]:
     return patterns
 
 
-def create_redactor_from_settings() -> PIIRedactor:
+def create_redactor_from_settings(settings: "Settings | None" = None) -> PIIRedactor:
     """Create a PIIRedactor from application settings."""
     from forensics.config import get_settings
 
-    settings = get_settings()
+    settings = settings or get_settings()
     entity_types = (
         frozenset(t.strip() for t in settings.pii_entity_types.split(",") if t.strip())
         if settings.pii_redaction_enabled

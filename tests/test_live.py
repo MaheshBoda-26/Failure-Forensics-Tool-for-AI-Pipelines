@@ -28,7 +28,12 @@ from dotenv import dotenv_values
 
 from forensics.analyzer_simple import analyze_trace
 from forensics.config import get_settings, reset_settings
-from forensics.llm import QuotaExhaustedError, RateLimitError, using_llm_client
+from forensics.llm import (
+    NIM_DEFAULT_BASE_URL,
+    QuotaExhaustedError,
+    RateLimitError,
+    using_llm_client,
+)
 from forensics.models import Document, DocumentType, Trace
 from forensics.pipeline import Pipeline
 from forensics.tracing import finalize_trace, trace_context
@@ -39,16 +44,21 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 #: The obviously-fake key `tests/conftest.py` installs for offline tests.
 _FAKE_KEY_PREFIX = "nvapi-test"
+_SMOKE_MAX_SPEND_USD = 0.05
 
 
 def _real_api_key() -> str | None:
-    """The real key from the environment or `.env`, never the synthetic one."""
+    """Read a NVIDIA-specific key and allow placeholders to fall through."""
     for candidate in (
         os.environ.get("FORENSICS_LIVE_API_KEY"),
         os.environ.get("NVIDIA_API_KEY"),
         dotenv_values(_REPO_ROOT / ".env").get("NVIDIA_API_KEY"),
     ):
-        if candidate and not candidate.startswith(_FAKE_KEY_PREFIX):
+        if (
+            candidate
+            and candidate.startswith("nvapi-")
+            and not candidate.startswith(_FAKE_KEY_PREFIX)
+        ):
             return candidate
     return None
 
@@ -60,17 +70,7 @@ def real_nim_configuration(
     """Use the real model configuration and keep live test state isolated."""
     key = _real_api_key()
     if key is None:
-        pytest.skip("no real NVIDIA_API_KEY configured (set one in .env or FORENSICS_LIVE_API_KEY)")
-    if os.environ.get("CI") == "true" and any(
-        not os.environ.get(name, "").strip()
-        for name in (
-            "PIPELINE_MODEL_PRICE_IN",
-            "PIPELINE_MODEL_PRICE_OUT",
-            "PIPELINE_FALLBACK_MODEL_PRICE_IN",
-            "PIPELINE_FALLBACK_MODEL_PRICE_OUT",
-        )
-    ):
-        pytest.skip("configure input and output model rates for the CI smoke spend caps")
+        pytest.skip("set a NVIDIA-prefixed key locally as FORENSICS_LIVE_API_KEY")
 
     monkeypatch.setenv("NVIDIA_API_KEY", key)
     monkeypatch.setenv("DRY_RUN", "false")
@@ -78,11 +78,27 @@ def real_nim_configuration(
     monkeypatch.setenv("OTEL_EXPORTER", "none")
     monkeypatch.setenv("PII_REDACTION_ENABLED", "true")
     monkeypatch.setenv("CHECK_PLUGINS", "")
+    monkeypatch.setenv("CACHE_ENABLED", "false")
+    monkeypatch.setenv("SPEND_PREFLIGHT_ENABLED", "true")
     if trace_dir := os.environ.get("FORENSICS_LIVE_TRACE_DIR"):
         monkeypatch.setenv("TRACES_DIR", trace_dir)
 
     reset_settings()
-    get_settings()
+    settings = get_settings()
+    if settings.api_base_url.rstrip("/") != NIM_DEFAULT_BASE_URL:
+        pytest.skip("the NVIDIA smoke requires the official NVIDIA NIM endpoint")
+    if not all(
+        model.price_in_per_1m > 0 and model.price_out_per_1m > 0
+        for model in (settings.pipeline_model, settings.pipeline_fallback_model)
+    ):
+        pytest.skip("configure positive NVIDIA input and output model rates for the smoke cap")
+    monkeypatch.setenv(
+        "SPEND_CAP_PER_RUN_USD", str(min(settings.spend_cap_per_run_usd, _SMOKE_MAX_SPEND_USD))
+    )
+    monkeypatch.setenv(
+        "SPEND_CAP_GLOBAL_USD", str(min(settings.spend_cap_global_usd, _SMOKE_MAX_SPEND_USD))
+    )
+    reset_settings()
     yield
     reset_settings()
 

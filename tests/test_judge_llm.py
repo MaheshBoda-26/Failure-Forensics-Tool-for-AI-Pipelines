@@ -382,6 +382,24 @@ def test_judge_cost_is_tagged_separately_in_the_ledger(
     assert client.nim.spend_tracker.global_spend_usd == pytest.approx(EXPECTED_JUDGE_COST)
 
 
+def test_judge_shares_the_pipeline_run_cap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("PIPELINE_MODEL_PRICE_IN", "1.0")
+    _enable_judge(monkeypatch)
+    calls: list[httpx.Request] = []
+    client = _judge_client(_recording_handler(_judge_verdict(), calls), tmp_path)
+    _install_client(monkeypatch, client)
+    trace = _failing_trace()
+    trace.spans[1].model_id = get_settings().pipeline_model.model_id
+    trace.spans[1].provider = get_settings().pipeline_model.provider
+    trace.spans[1].prompt_tokens = 500_000
+
+    diagnosis = analyze_trace(trace, DOC)
+
+    assert calls == []
+    assert diagnosis.judge_analysis is None
+    assert diagnosis.root_cause_step == "extraction"
+
+
 def test_pipeline_spend_is_not_misattributed_to_the_judge(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

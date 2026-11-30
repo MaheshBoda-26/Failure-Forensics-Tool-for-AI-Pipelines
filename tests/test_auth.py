@@ -12,6 +12,7 @@ cached `Storage`/`AuthManager` so no test touches the repository's database.
 
 import json
 import sqlite3
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -214,12 +215,27 @@ def test_auth_off_multi_tenant_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_auth_off_single_tenant_starts_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     """AUTH_ENABLED=false with one tenant starts without a tenant warning."""
     monkeypatch.setenv("AUTH_ENABLED", "false")
-    reset_settings()
-    storage = Storage()
-    storage.create_tenant(Tenant(tenant_id="tenant-a", name="Tenant A"))
+    monkeypatch.setenv("DRY_RUN", "true")
 
-    validate_startup()  # must not raise or warn about tenants
-    reset_settings()
+    # A fresh database already contains the default tenant.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        validate_startup()
+
+
+def test_auth_off_refuse_policy_requires_storage_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.setenv("AUTH_OFF_MULTI_TENANT_POLICY", "refuse")
+
+    def storage_unavailable() -> None:
+        raise OSError("Storage unavailable")
+
+    monkeypatch.setattr(forensics.storage, "get_storage", storage_unavailable)
+    with pytest.raises(ValueError, match="Cannot verify tenant isolation"):
+        validate_startup()
 
 
 # ─── Criterion 2: AUTH_ENABLED=true requires a bearer key ────────────────────

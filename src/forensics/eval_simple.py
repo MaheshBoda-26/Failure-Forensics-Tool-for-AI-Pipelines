@@ -6,6 +6,7 @@ the current pipeline, and tracks whether known failures are still failing or fix
 
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,8 @@ from forensics.models import (
 from forensics.pipeline import Pipeline
 from forensics.storage import get_storage
 from forensics.storage_base import StorageBase
+
+logger = logging.getLogger(__name__)
 
 
 def _pipeline_version() -> str:
@@ -332,84 +335,125 @@ async def run_eval(tenant_id: str | None = None) -> EvalRun | None:
     )
     run = storage.create_eval_run(run)
 
-    # Resolve each case's source document and re-run it. `using_llm_client`
-    # guarantees the httpx pool is released: constructing the client without a
-    # context manager leaked an open connection pool on every CLI eval, API
-    # trigger and nightly scheduled run.
-    async with using_llm_client(cache_dir=_cache_dir()) as client:
-        passed, failed, results = await _evaluate_cases(
-            storage, run, cases, Pipeline(client=client)
-        )
+    try:
+        async with using_llm_client(cache_dir=_cache_dir()) as client:
+            await _evaluate_cases(storage, run, cases, Pipeline(client=client))
+    except asyncio.CancelledError:
+        run.error_code = "interrupted"
+        try:
+            _finish_run(storage, run)
+        except Exception:
+            logger.exception("Could not record interrupted eval run %s", run.run_id)
+        raise
+    except Exception:
+        # Infrastructure failure prevented the suite from finishing. Keep
+        # persisted results and expose a stable reason without provider details.
+        run.error_code = "eval_failed"
+        logger.exception("Eval run %s could not finish", run.run_id)
 
-    # Update run summary
-    run.total_cases = len(results)
-    run.passed_count = passed
-    run.failed_count = failed
-    run.completed_at = datetime.now(UTC)
-    storage.update_eval_run(
-        run.run_id,
-        completed_at=run.completed_at,
-        total_cases=run.total_cases,
-        passed_count=passed,
-        failed_count=failed,
+    _finish_run(storage, run)
+    print(
+        f"\nEval Run {run.status}: {run.passed_count} passed, "
+        f"{run.failed_count} failed, {run.errored_count} errored"
     )
-
-    print(f"\nEval Run Complete: {passed} passed, {failed} failed, {len(results)} total")
     return run
+
+
+def _finish_run(storage: StorageBase, run: EvalRun) -> None:
+    run.completed_at = datetime.now(UTC)
+    if run.error_code:
+        try:
+            results = storage.get_eval_results_for_run(run.run_id)
+        except Exception:
+            logger.exception("Could not reconcile written results for eval run %s", run.run_id)
+        else:
+            # A result write may have committed before the connection failed.
+            # Include every result still available in the persisted summary.
+            run.total_cases = len(results)
+            run.errored_count = sum("error_code" in result.details for result in results)
+            run.passed_count = sum(result.fixed for result in results)
+            run.failed_count = run.total_cases - run.errored_count - run.passed_count
+
+    for attempt in range(2):
+        try:
+            storage.update_eval_run(
+                run.run_id,
+                completed_at=run.completed_at,
+                total_cases=run.total_cases,
+                passed_count=run.passed_count,
+                failed_count=run.failed_count,
+                tenant_id=run.tenant_id,
+                errored_count=run.errored_count,
+                error_code=run.error_code,
+            )
+            return
+        except Exception:
+            if attempt:
+                raise
+            logger.warning("Retrying terminal write for eval run %s", run.run_id, exc_info=True)
 
 
 async def _evaluate_cases(
     storage: StorageBase, run: EvalRun, cases: list[EvalCase], pipeline: Pipeline
-) -> tuple[int, int, list[EvalResult]]:
-    """Re-run every case against the current pipeline: (passed, failed, results).
-
-    Each case's source document is resolved through its own trace. `case.trace_id`
-    is a trace id, not a document id: the previous lookup used it directly
-    against a doc-id-keyed map, so every case missed and the run evaluated
-    nothing.
-    """
-    passed = 0
-    failed = 0
-    results: list[EvalResult] = []
-
+) -> None:
+    """Persist each evaluated case and keep infrastructure errors separate from regressions."""
     for case in cases:
-        trace = storage.get_trace(case.trace_id, tenant_id=case.tenant_id)
-        if trace is None:
-            print(f"Warning: Trace {case.trace_id} is gone (case {case.case_id})")
-            continue
-        doc_text = _document_text_for_trace(storage, case.trace_id, tenant_id=case.tenant_id)
-        if not doc_text:
-            print(f"Warning: No document text for trace {case.trace_id} (case {case.case_id})")
-            continue
+        try:
+            result = await _replay_case(storage, run, case, pipeline)
+        except Exception:
+            logger.exception("Eval case %s failed in run %s", case.case_id, run.run_id)
+            result = _case_error(run, case, "case_execution_failed")
 
-        # Re-run against the document the case came from and judge against its
-        # label, so a misclassification case is scored by the label-grounding
-        # check rather than silently skipped.
-        resolved_expected = (
-            trace.expected_type.value if trace.expected_type else None
-        ) or document_ground_truth(trace.document_id)
-        result = await run_eval_case(
-            case,
-            pipeline,
-            doc_text,
-            document_id=trace.document_id,
-            expected_type=resolved_expected,
-        )
-        result.run_id = run.run_id
-
+        # If the result itself cannot be saved, stop the run. Its existing
+        # results and counts still identify which cases actually finished.
         storage.create_eval_result(result)
-        results.append(result)
-
-        if result.fixed:
-            passed += 1
+        run.total_cases += 1
+        if "error_code" in result.details:
+            run.errored_count += 1
+            status = "ERROR"
+        elif result.fixed:
+            run.passed_count += 1
             status = "OK FIXED"
         else:
-            failed += 1
+            run.failed_count += 1
             status = "XX STILL FAILING"
 
         print(f"  {status} {case.case_id[:12]} ({case.failing_step}): {case.category.value}")
 
-    return passed, failed, results
+
+async def _replay_case(
+    storage: StorageBase, run: EvalRun, case: EvalCase, pipeline: Pipeline
+) -> EvalResult:
+    trace = storage.get_trace(case.trace_id, tenant_id=case.tenant_id)
+    if trace is None:
+        return _case_error(run, case, "source_trace_missing")
+    doc_text = resolve_document_text(trace)
+    if not doc_text:
+        return _case_error(run, case, "source_document_missing")
+    resolved_expected = (
+        trace.expected_type.value if trace.expected_type else None
+    ) or document_ground_truth(trace.document_id)
+    result = await run_eval_case(
+        case,
+        pipeline,
+        doc_text,
+        document_id=trace.document_id,
+        expected_type=resolved_expected,
+    )
+    result.run_id = run.run_id
+    return result
+
+
+def _case_error(run: EvalRun, case: EvalCase, error_code: str) -> EvalResult:
+    return EvalResult(
+        run_id=run.run_id,
+        case_id=case.case_id,
+        step_name=case.failing_step,
+        score=0.0,
+        fixed=False,
+        details={"error_code": error_code},
+        tenant_id=case.tenant_id,
+    )
 
 
 def print_eval_results(run_id: str) -> None:
@@ -425,7 +469,10 @@ def print_eval_results(run_id: str) -> None:
     print(f"\n{'=' * 80}")
     print(f"EVAL RUN: {run.run_id} | Pipeline: {run.pipeline_version}")
     print(f"Started: {run.started_at} | Completed: {run.completed_at or 'N/A'}")
-    print(f"Total: {run.total_cases} | Passed: {run.passed_count} | Failed: {run.failed_count}")
+    print(
+        f"Status: {run.status} | Total: {run.total_cases} | Passed: {run.passed_count} "
+        f"| Failed: {run.failed_count} | Errors: {run.errored_count}"
+    )
     print(f"{'=' * 80}")
     print(f"{'Case ID':<15} {'Step':<20} {'Score':<8} {'Fixed':<6} {'Details'}")
     print(f"{'-' * 80}")
@@ -433,7 +480,7 @@ def print_eval_results(run_id: str) -> None:
     for result in results:
         fixed_str = "yes" if result.fixed else "no"
         score_str = f"{result.score:.2f}"
-        details = result.details.get("category", "") if result.details else ""
+        details = result.details.get("error_code") or result.details.get("category", "")
         parts = [
             f"{result.case_id[:14]:<15}",
             f"{result.step_name:<20}",

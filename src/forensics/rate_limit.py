@@ -113,14 +113,26 @@ class RateLimiter:
                 return capacity, time.time()
             return float(row[0]), float(row[1])
 
-    def try_consume(self, tenant_id: str, tokens: int = 1) -> tuple[bool, float]:
+    def try_consume(
+        self,
+        tenant_id: str,
+        tokens: int = 1,
+        *,
+        requests_per_minute: int | None = None,
+        burst: int | None = None,
+    ) -> tuple[bool, float]:
         """Try to consume tokens from the bucket atomically.
 
         Returns (success, retry_after_seconds).
         """
         settings = _active_settings()
-        capacity = float(settings.rate_limit_burst + settings.rate_limit_requests_per_minute)
-        refill_rate = settings.rate_limit_requests_per_minute / 60.0
+        sustained = (
+            settings.rate_limit_requests_per_minute
+            if requests_per_minute is None
+            else requests_per_minute
+        )
+        capacity = float((settings.rate_limit_burst if burst is None else burst) + sustained)
+        refill_rate = sustained / 60.0
 
         if self._use_postgres:
             storage: Any = get_storage()

@@ -154,12 +154,15 @@ same SQLite file as the (redacted) traces. A finished job's payload is cleared t
 
 * `inline` (default): `doc_text` is stored in the job payload, exactly as before,
   and cleared when the job reaches a terminal state.
-* `reference`: `POST /pipeline/run` stores only `{doc_id, expected_type}` — no
-  `doc_text`. The worker resolves the text via `read_document` at claim time, so
-  the document must already be in the dataset or persisted as an upload. The
-  endpoint fails synchronously at enqueue time when the document cannot be
-  resolved, so the caller learns immediately instead of when a worker claims the
-  job.
+* `reference`: `POST /pipeline/run` stores the document ID, expected type, and
+  immutable revision ID in the queue. It saves the submitted text to that
+  revision before enqueueing, and the worker loads the exact revision at claim
+  time. With PII redaction enabled, the worker processes the redacted copy.
+
+Job HTTP responses expose status, safe result metadata, and generic errors.
+Revision files live in tenant-scoped directories under `DATA_DIR`. API servers,
+workers, and eval runners must share that volume when they run on separate
+hosts. Preserve it alongside trace artifacts for historical replay.
 
 **Mitigation**: payloads are cleared on `completed`/`failed` and
 `QUEUE_JOB_TTL` (default 24h) only ever deletes terminal rows. A deployment that
@@ -262,24 +265,21 @@ closes, so it was rejected.
 
 ## 8. ~~No pre-flight cost check~~ — **RESOLVED**
 
-**Limitation**: spend caps were enforced *after* the response, using actual
-token counts. Nothing rejected a request that was likely to exceed a cap before
-sending it, so one request could overshoot the per-run cap and the global cap
-could be overshot by one request.
+**Resolution.** Before each provider attempt, the client estimates cost from
+prompt UTF-8 bytes, chat framing, the full output token budget, and configured
+prices. It reserves that amount in `SPEND_FILE` under an exclusive lock. Each
+new reservation counts pending requests and settled spend toward both limits.
+The client settles the reservation using reported token usage, releases it for
+a known rejection, and conservatively charges the estimate when the provider
+might have billed the request without returning usage.
 
-**Resolution**: `SpendTracker.check_preflight` and
-`NIMClient.estimate_call_cost` refuse a call *before* it is sent when its
-worst-case cost would breach either cap. The estimate is deliberately an upper
-bound — the measured prompt at ~4 characters per token, plus the full
-`max_tokens` output budget at the configured prices — and it is skipped entirely
-when the estimate is zero (the shipped zero prices). `SPEND_PREFLIGHT_ENABLED=false`
-restores the old post-hoc-only behaviour.
-
-**Impact**: a call that would in fact have fit under the cap can be refused when
-the *bound* does not fit. That is the intended trade: a false refusal costs
-nothing, while an overshoot is already billed. The heuristic chars-per-token
-constant is a fixed 4; a very terse or non-Latin prompt could be under-counted,
-so the post-hoc check remains the backstop.
+**Operational limits.** The estimate can refuse a call that would have fit.
+Use configured prices and leave `SPEND_PREFLIGHT_ENABLED=true` to enforce the
+pre-request cap. An unreadable or unwritable ledger stops live dispatch.
+Processes share a cap when they share the same ledger and the filesystem
+supports exclusive advisory locks. Upgrade all processes that share a ledger
+together. After a process interruption, reconcile outstanding reservations
+against provider billing before clearing them.
 
 ## 9. Prompt templates are not stored with traces — **MITIGATED**
 
@@ -398,16 +398,15 @@ check defaults to the *narrow* scope, so a new route that forgets to declare
 issue requests as fast as the process could serve them and consume the whole
 instance's capacity.
 
-**Resolution**: `rate_limit.py` implements a per-tenant token bucket persisted in
-SQLite (so limits survive a restart and apply across workers):
-`RATE_LIMIT_ENABLED`, `RATE_LIMIT_REQUESTS_PER_MINUTE`, `RATE_LIMIT_BURST`. A
-FastAPI middleware rejects over-limit requests with `429` and a `Retry-After`
-header, deriving the tenant from the same API key the endpoint will use.
+**Resolution**: The API bounds raw request bodies with `REQUEST_MAX_BODY_BYTES`
+and applies a database-backed client quota before authentication in both the
+demo and authenticated mode. Configure it with `PRE_AUTH_REQUESTS_PER_MINUTE`
+and `PRE_AUTH_BURST`. Clients sharing a proxy address can share a quota, so set
+trusted proxy handling at the deployment edge. The bucket set has a fixed size.
 
-**Impact**: the limiter is process-local in its accounting only in the sense
-that the bucket rows live in the shared database; the demo stays
-`RATE_LIMIT_ENABLED=false`. The spend caps remain per-process, which is a
-separate limitation (item 8).
+The optional, separate tenant quotas use `RATE_LIMIT_ENABLED`,
+`RATE_LIMIT_REQUESTS_PER_MINUTE`, and `RATE_LIMIT_BURST`. Both limiters return
+`429` with a `Retry-After` header.
 
 ---
 
@@ -518,17 +517,17 @@ are out of scope for a single-service demo.
 | 2 | ~~No reaper for jobs whose worker died~~ — **RESOLVED** | ~~Medium~~ | `QUEUE_STALL_TIMEOUT` + heartbeat + periodic reaper + CLI command |
 | 3 | ~~Scheduled eval is instance-wide~~ — **RESOLVED** | ~~Low~~ | One run per active tenant, compared against that tenant's own history |
 | 4 | Auth off = all tenants visible | Medium | `AUTH_OFF_MULTI_TENANT_POLICY` warn/refuse; deployment-wide switch; writes still stamp a tenant |
-| 5 | In-flight job payload holds raw text | Medium | `QUEUE_PAYLOAD_MODE=reference` stores only `{doc_id, expected_type}`; fails at enqueue if unresolved; cleared at terminal state |
+| 5 | In-flight job payload holds raw text | Medium | `QUEUE_PAYLOAD_MODE=reference` stores an immutable revision ID in place of text. Job responses omit internal payloads. |
 | 6 | ~~`context_loss` fault needs entities~~ — **RESOLVED** | ~~Low~~ | Unscoreable faults are reported as `n/a`, not as misses; score against a real trace to exercise it |
 | 7 | DRY_RUN's canned output is a fixture, not model behaviour | Low | Reproduces all 15 labels; still needs a real key for accuracy |
 | 7b | Re-diagnosing a persisted trace sees redacted spans | Low | 409/override contract: stored diagnosis returned with `X-Diagnosis-Source: stored`; `?allow_redacted=true` sets `degraded_reason` |
-| 8 | ~~No pre-flight cost check~~ — **RESOLVED** | ~~Low~~ | Worst-case estimate refused before the call; `SPEND_PREFLIGHT_ENABLED` to disable |
+| 8 | ~~No pre-flight cost check~~ — **RESOLVED** | ~~Low~~ | Atomic spend reservation before each provider attempt |
 | 9 | Prompt templates not archived | Low | Templates archived in `prompt_templates` (one row per name/version); `Span.prompt_template` recorded; `GET /prompt-templates`, `forensics prompts list/show` |
 | 10 | Prices default to 0.0 | Medium | `prices_configured` announced at startup, `/runtime`, and `validate-config --strict-prices`; set real prices in `.env` |
 | 11 | Single-writer SQLite | Low | WAL + `busy_timeout`; `db_path` is substitutable |
 | 12 | Propagation check is a heuristic | Low | Cascade suppression: earliest failing step is root cause, later `propagation` failures listed as downstream evidence; skipped (pass-with-note) when upstream has no salient terminology |
 | 13 | ~~Keys never expire, no scopes~~ — **RESOLVED** | ~~Medium~~ | `--ttl` + `AUTH_KEY_TTL_DAYS` for expiry; `--scope read` for a read-only key, enforced per route |
-| 14 | ~~No rate limiting~~ — **RESOLVED** | ~~Low~~ | Per-tenant token bucket in SQLite with `RATE_LIMIT_ENABLED`, `RATE_LIMIT_REQUESTS_PER_MINUTE`, `RATE_LIMIT_BURST` |
+| 14 | ~~No rate limiting~~ — **RESOLVED** | ~~Low~~ | Request body cap and client quotas before authentication, plus optional per-tenant quotas |
 | 15 | Small demo dataset (15 documents) | Low | `generate-dataset` is seeded and reproducible; `dataset_large/` ships 150 documents / 43 seeded failures |
 | 16 | Live model calls not in CI | Medium | Weekly scheduled live smoke job (`cron "0 6 * * 1"` + `workflow_dispatch`), one document, spend caps, artifact + job summary |
 | 17 | No orchestrator or tenant fairness | Low | `QUEUE_MAX_INFLIGHT_PER_TENANT` coarse per-tenant cap; `QUEUE_DEAD_LETTER_ENABLED` dead-letter; `queue stats` + `GET /queue/stats` |

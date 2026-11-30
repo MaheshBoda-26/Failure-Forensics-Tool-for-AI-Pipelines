@@ -12,8 +12,8 @@ Notes on the concurrency:
   main thread of the main interpreter, and raises `NotImplementedError` on
   Windows; when it is unavailable the loop still exits on `stop()`, which is what
   the tests and an embedding caller use.
-* A crashed worker leaves its claimed job `running` forever. There is no reaper;
-  that is a documented gap, not an oversight — see `docs/limitations.md`.
+* The reaper makes expired claims available again. A worker can complete a
+  reclaimed job from its persisted result.
 """
 
 import asyncio
@@ -23,16 +23,16 @@ import signal
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from forensics.analyzer_simple import analyze_trace
 from forensics.config import get_settings
-from forensics.documents import has_dataset_document, read_document, store_document
+from forensics.documents import persist_document_revision, read_document, read_document_revision
 from forensics.llm import using_llm_client
-from forensics.models import DEFAULT_TENANT_ID, Document
-from forensics.pii import create_redactor_from_settings
+from forensics.models import DEFAULT_TENANT_ID, Diagnosis, Document, Trace
 from forensics.pipeline import Pipeline
-from forensics.queue import Job, JobQueue
+from forensics.queue import JOB_DIAGNOSIS_SUFFIX, JOB_TRACE_PREFIX, Job, JobQueue
 from forensics.storage import get_storage
 from forensics.storage_base import StorageBase
 from forensics.tracing import trace_context
@@ -41,6 +41,20 @@ logger = logging.getLogger(__name__)
 
 #: A long-running worker looks for expired jobs at most this often.
 _CLEANUP_INTERVAL_SECONDS = 3600.0
+_COMPLETION_ATTEMPTS = 3
+
+
+class _ClaimLost(Exception):
+    """The worker no longer owns the queue claim."""
+
+
+def _job_result(trace: Trace, diagnosis: Diagnosis) -> dict[str, Any]:
+    return {
+        "trace_id": trace.trace_id,
+        "diagnosis_id": diagnosis.diagnosis_id,
+        "root_cause_step": diagnosis.root_cause_step,
+        "status": trace.status.value,
+    }
 
 
 async def process_document(
@@ -51,6 +65,9 @@ async def process_document(
     doc_text: str,
     expected_type: str | None = None,
     tenant_id: str = DEFAULT_TENANT_ID,
+    document_revision_id: str | None = None,
+    trace_id: str | None = None,
+    before_persist: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run the pipeline on one document and persist the trace and diagnosis.
 
@@ -59,29 +76,12 @@ async def process_document(
     record that tenant B can read.
     """
     document = Document(content=doc_text)
-    with trace_context(document_id=doc_id, tenant_id=tenant_id) as ctx:
+    with trace_context(trace_id=trace_id, document_id=doc_id, tenant_id=tenant_id) as ctx:
         await pipeline.run(document, document_id=doc_id)
         trace = ctx.trace
 
     if trace is None:
         raise RuntimeError("pipeline produced no trace")
-
-    # Persist an uploaded document so `POST /traces/{id}/diagnose` and the eval
-    # loop can resolve it later. Without this every trace created through
-    # `POST /pipeline/run` answered 404 on diagnose and was silently skipped by
-    # the evaluator. Dataset documents are never copied or shadowed, and the
-    # upload lands in the owning tenant's directory so a same-named upload from
-    # another tenant cannot overwrite it.
-    #
-    # The file is redacted first when redaction is enabled: the JSON trace is
-    # scrubbed by `finalize_trace`, but this side file was written verbatim, so
-    # `PII_REDACTION_ENABLED=true` still left plaintext documents on disk.
-    if not has_dataset_document(doc_id):
-        persisted_text = doc_text
-        redactor = create_redactor_from_settings()
-        if redactor.enabled:
-            persisted_text, _ = redactor.redact(persisted_text)
-        store_document(doc_id, persisted_text, tenant_id=tenant_id)
 
     # Analyze *before* `save_trace`: finalize_trace redacts the trace in place
     # when PII_REDACTION_ENABLED is on, and an entity-grounding check run against
@@ -101,15 +101,19 @@ async def process_document(
 
     diagnosis = await asyncio.to_thread(analyze_trace, trace, doc_text, resolved_expected)
     diagnosis.tenant_id = tenant_id
+    if trace_id is not None:
+        diagnosis.diagnosis_id = trace_id + JOB_DIAGNOSIS_SUFFIX
+    if before_persist is not None:
+        before_persist()
+    trace.document_revision_id = document_revision_id or persist_document_revision(
+        doc_id, doc_text, tenant_id
+    )
+    if trace.document_revision_id is None:
+        raise OSError("Could not persist the document revision")
     storage.save_trace(trace)
     storage.create_diagnosis(diagnosis)
 
-    return {
-        "trace_id": trace.trace_id,
-        "diagnosis_id": diagnosis.diagnosis_id,
-        "root_cause_step": diagnosis.root_cause_step,
-        "status": trace.status.value,
-    }
+    return _job_result(trace, diagnosis)
 
 
 class PipelineWorker:
@@ -172,27 +176,10 @@ class PipelineWorker:
         heartbeat_task = asyncio.create_task(self._heartbeat_loop(job))
         try:
             try:
-                doc_id = job.payload["doc_id"]
-
-                doc_text = job.payload.get("doc_text")
-                if doc_text is None:
-                    doc_text = read_document(doc_id, job.tenant_id)
-                    if doc_text is None:
-                        if get_settings().queue_payload_mode == "reference":
-                            raise ValueError(
-                                f"Document {doc_id!r} is not resolvable in reference "
-                                f"payload mode: it is not in the dataset and was not "
-                                f"persisted as an upload for tenant {job.tenant_id}."
-                            )
-                        doc_text = job.payload["doc_text"]
-                result = await process_document(
-                    pipeline,
-                    self.storage,
-                    doc_id=doc_id,
-                    doc_text=doc_text,
-                    expected_type=job.payload.get("expected_type"),
-                    tenant_id=job.tenant_id,
-                )
+                result = await self._get_or_process_result(pipeline, job)
+            except _ClaimLost:
+                logger.info("Job %s lost its claim before persistence", job.job_id)
+                return
             except Exception as error:
                 logger.exception("Job %s failed", job.job_id)
                 try:
@@ -209,25 +196,80 @@ class PipelineWorker:
                     logger.info("Job %s recorded as %s", job.job_id, status.value)
                 return
 
-            self.queue.complete(job.job_id, result, claim_started_at=job.started_at)
+            await self._complete_job(job, result)
         finally:
             heartbeat_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat_task
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+    async def _get_or_process_result(self, pipeline: Pipeline, job: Job) -> dict[str, Any]:
+        trace_id = JOB_TRACE_PREFIX + job.job_id
+        # A previous worker may have saved the work but lost the final queue
+        # update. Recover the tenant's result before resolving any source text.
+        trace = self.storage.get_trace(trace_id, tenant_id=job.tenant_id)
+        if trace is not None:
+            diagnosis = self.storage.get_diagnosis(
+                trace_id + JOB_DIAGNOSIS_SUFFIX, tenant_id=job.tenant_id
+            )
+            if diagnosis is not None:
+                return _job_result(trace, diagnosis)
+
+        doc_id = job.payload["doc_id"]
+        doc_text = job.payload.get("doc_text")
+        revision_id = job.payload.get("document_revision_id")
+        if doc_text is None:
+            if revision_id is None:
+                doc_text = read_document(doc_id, job.tenant_id)
+            else:
+                doc_text = read_document_revision(doc_id, revision_id, job.tenant_id)
+        if doc_text is None:
+            raise ValueError(f"Document {doc_id!r} is not resolvable for job {job.job_id}")
+
+        def require_claim() -> None:
+            if not self._renew_claim(job):
+                raise _ClaimLost
+
+        return await process_document(
+            pipeline,
+            self.storage,
+            doc_id=doc_id,
+            doc_text=doc_text,
+            expected_type=job.payload.get("expected_type"),
+            tenant_id=job.tenant_id,
+            document_revision_id=revision_id,
+            trace_id=trace_id,
+            before_persist=require_claim,
+        )
+
+    async def _complete_job(self, job: Job, result: dict[str, Any]) -> None:
+        for attempt in range(_COMPLETION_ATTEMPTS):
+            try:
+                # A false result means the claim has already ended. This also
+                # covers a successful commit followed by a connection error.
+                await asyncio.to_thread(
+                    self.queue.complete, job.job_id, result, claim_started_at=job.started_at
+                )
+                return
+            except Exception:
+                logger.exception("Could not complete job %s (attempt %d)", job.job_id, attempt + 1)
+                if attempt + 1 < _COMPLETION_ATTEMPTS:
+                    await asyncio.sleep(min(self.poll_interval, 1.0))
+
+    def _renew_claim(self, job: Job) -> bool:
+        return self.queue.heartbeat(
+            job.job_id, self.worker_id, self.stall_timeout, claim_started_at=job.started_at
+        )
 
     async def _heartbeat_loop(self, job: Job) -> None:
         """Periodically extend the claim expiration for a running job."""
         # Heartbeat at 1/3 of the stall timeout, so we have 2 intervals of grace
         interval = self.stall_timeout / 3
-        try:
-            while True:
-                await asyncio.sleep(interval)
-                if not self.queue.heartbeat(
-                    job.job_id, self.worker_id, self.stall_timeout, claim_started_at=job.started_at
-                ):
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                if not await asyncio.to_thread(self._renew_claim, job):
                     return
-        except asyncio.CancelledError:
-            pass
+            except Exception:
+                logger.exception("Could not renew the claim for job %s", job.job_id)
 
     async def run(self) -> None:
         """Process jobs until `stop()` or a termination signal.
@@ -259,20 +301,30 @@ class PipelineWorker:
         last_reaper = time.monotonic()
         reaper_interval = max(self.stall_timeout, 60)  # Run reaper at least every stall_timeout
         while self._running:
-            processed = await self.run_once(pipeline)
+            try:
+                processed = await self.run_once(pipeline)
+            except Exception:
+                logger.exception("Could not process queue batch")
+                processed = 0
             if processed == 0:
                 await asyncio.sleep(self.poll_interval)
             now = time.monotonic()
             if self.job_ttl and now - last_cleanup >= _CLEANUP_INTERVAL_SECONDS:
-                removed = self.queue.cleanup(self.job_ttl)
-                if removed:
-                    logger.info("Cleaned up %d expired jobs", removed)
+                try:
+                    removed = self.queue.cleanup(self.job_ttl)
+                    if removed:
+                        logger.info("Cleaned up %d expired jobs", removed)
+                except Exception:
+                    logger.exception("Could not clean up expired queue jobs")
                 last_cleanup = now
             # Run reaper to reclaim stalled jobs from other workers
             if now - last_reaper >= reaper_interval:
-                reclaimed = self.queue.reclaim_stalled_jobs(self.stall_timeout)
-                if reclaimed:
-                    logger.info("Reclaimed %d stalled jobs", reclaimed)
+                try:
+                    reclaimed = self.queue.reclaim_stalled_jobs(self.stall_timeout)
+                    if reclaimed:
+                        logger.info("Reclaimed %d stalled jobs", reclaimed)
+                except Exception:
+                    logger.exception("Could not reclaim stalled queue jobs")
                 last_reaper = now
 
 

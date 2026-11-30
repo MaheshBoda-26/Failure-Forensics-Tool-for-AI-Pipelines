@@ -9,9 +9,7 @@ raising `database is locked`.
 
 Two deliberate differences from the spec's sketch:
 
-* `Job` is a pydantic model rather than a dataclass. The API returns jobs
-  directly, and pydantic gives the response an actual schema instead of guessing
-  at `payload: dict`.
+* `Job` is a pydantic model for internal queue records, including their payload.
 * A job's payload is cleared when the job reaches a terminal state. The payload
   carries the raw document text the pipeline is about to process. It is the
   pipeline's *input*, and redacting it would change what the model sees, so it is
@@ -38,6 +36,34 @@ from forensics.config import get_settings
 
 #: Payload retained for a finished job: empty, never the document text.
 _CLEARED_PAYLOAD = "{}"
+JOB_TRACE_PREFIX = "job-"
+JOB_DIAGNOSIS_SUFFIX = "-diagnosis"
+
+
+def _recover_completed_jobs_sql(
+    *, completed: str, now: str, empty: str, stalled: str, json_object: str
+) -> str:
+    # This trace and diagnosis pair is the durable output of one worker job.
+    # A manual re-diagnosis uses a different ID and cannot replace the result.
+    return f"""
+        UPDATE job_queue
+        SET status = {completed}, completed_at = {now}, payload = {empty},
+            error = NULL, claim_expires_at = NULL,
+            result = {json_object}(
+                'trace_id', trace.trace_id,
+                'diagnosis_id', diagnosis.diagnosis_id,
+                'root_cause_step', diagnosis.root_cause_step,
+                'status', trace.status
+            )
+        FROM traces AS trace
+        JOIN diagnoses AS diagnosis
+            ON diagnosis.trace_id = trace.trace_id AND diagnosis.tenant_id = trace.tenant_id
+            AND diagnosis.diagnosis_id = trace.trace_id || '{JOB_DIAGNOSIS_SUFFIX}'
+        WHERE {stalled} AND job_queue.attempts >= job_queue.max_attempts
+            AND trace.trace_id = '{JOB_TRACE_PREFIX}' || job_queue.job_id
+            AND trace.tenant_id = job_queue.tenant_id
+    """
+
 
 _SCHEMA = (
     """
@@ -85,17 +111,17 @@ def _preserve_doc_reference(tenant_id: str, raw_payload: Any) -> str | None:
     if not isinstance(doc_id, str) or not doc_id:
         return None
     doc_text = payload.get("doc_text")
-    if isinstance(doc_text, str) and doc_text:
-        from forensics.documents import has_dataset_document, store_document
-        from forensics.pii import create_redactor_from_settings
+    revision_id = payload.get("document_revision_id")
+    if revision_id is None and isinstance(doc_text, str) and doc_text:
+        from forensics.documents import persist_document_revision
 
-        if not has_dataset_document(doc_id):
-            persisted_text = doc_text
-            redactor = create_redactor_from_settings()
-            if redactor.enabled:
-                persisted_text, _ = redactor.redact(persisted_text)
-            store_document(doc_id, persisted_text, tenant_id=tenant_id)
-    return json.dumps({"doc_id": doc_id, "expected_type": payload.get("expected_type")})
+        revision_id = persist_document_revision(doc_id, doc_text, tenant_id)
+        if revision_id is None:
+            return None
+    reference = {"doc_id": doc_id, "expected_type": payload.get("expected_type")}
+    if isinstance(revision_id, str):
+        reference["document_revision_id"] = revision_id
+    return json.dumps(reference)
 
 
 class JobStatus(StrEnum):
@@ -961,10 +987,10 @@ class JobQueue:
         Finds jobs with status 'running' where `claim_expires_at` is in the past
         (or `claim_expires_at IS NULL` and `started_at < now - stall_timeout`).
         Jobs with remaining attempts (`attempts < max_attempts`) are reset to
-        'pending'; jobs that have already exhausted `max_attempts` are marked
-        'failed' so poison-pill crashes cannot loop forever.
+        'pending'. On the final attempt, a persisted trace and its worker
+        diagnosis recover the result. Other exhausted jobs move to 'failed'.
 
-        Returns the total number of stalled jobs processed (reclaimed or failed).
+        Returns the total number of stalled jobs settled or requeued.
         """
         now_dt = datetime.now(UTC)
         cutoff_dt = now_dt - timedelta(seconds=stall_timeout)
@@ -976,12 +1002,26 @@ class JobQueue:
 
             async def _pg_reclaim() -> int:
                 stalled_cond = (
-                    "status = $1 AND ("
+                    "job_queue.status = $1 AND ("
                     "(claim_expires_at IS NOT NULL AND claim_expires_at < $2) OR "
                     "(claim_expires_at IS NULL AND started_at IS NOT NULL AND started_at < $3)"
                     ")"
                 )
-                async with storage._conn() as conn:
+                async with storage._conn() as conn, conn.transaction():
+                    res_complete = await conn.execute(
+                        _recover_completed_jobs_sql(
+                            completed="$4",
+                            now="$2",
+                            empty="$5",
+                            stalled=stalled_cond,
+                            json_object="jsonb_build_object",
+                        ),
+                        JobStatus.RUNNING.value,
+                        now_dt,
+                        cutoff_dt,
+                        JobStatus.COMPLETED.value,
+                        _CLEARED_PAYLOAD,
+                    )
                     res_fail = await conn.execute(
                         f"""
                         UPDATE job_queue
@@ -1007,19 +1047,51 @@ class JobQueue:
                         cutoff_dt,
                         JobStatus.PENDING.value,
                     )
-                    return int(str(res_fail).split()[-1]) + int(str(res_requeue).split()[-1])
+                    return sum(
+                        int(str(result).split()[-1])
+                        for result in (res_complete, res_fail, res_requeue)
+                    )
 
             return int(storage._run_coro(_pg_reclaim()))
 
         now = now_dt.isoformat()
         cutoff = cutoff_dt.isoformat()
         stalled_where = (
-            "status = ? AND ("
+            "job_queue.status = ? AND ("
             "(claim_expires_at IS NOT NULL AND claim_expires_at < ?) OR "
             "(claim_expires_at IS NULL AND started_at IS NOT NULL AND started_at < ?)"
             ")"
         )
         with self._conn() as conn:
+            completed = 0
+            can_recover = conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM pragma_table_info('traces')
+                    WHERE name IN ('trace_id', 'tenant_id', 'status')) = 3
+                AND
+                    (SELECT COUNT(*) FROM pragma_table_info('diagnoses')
+                    WHERE name IN ('diagnosis_id', 'trace_id', 'tenant_id', 'root_cause_step')) = 4
+                """
+            ).fetchone()[0]
+            if can_recover:
+                completed = conn.execute(
+                    _recover_completed_jobs_sql(
+                        completed="?",
+                        now="?",
+                        empty="?",
+                        stalled=stalled_where,
+                        json_object="json_object",
+                    ),
+                    (
+                        JobStatus.COMPLETED.value,
+                        now,
+                        _CLEARED_PAYLOAD,
+                        JobStatus.RUNNING.value,
+                        now,
+                        cutoff,
+                    ),
+                ).rowcount
             fail_cursor = conn.execute(
                 f"""
                 UPDATE job_queue
@@ -1050,7 +1122,7 @@ class JobQueue:
                     cutoff,
                 ),
             )
-            return fail_cursor.rowcount + requeue_cursor.rowcount
+            return completed + fail_cursor.rowcount + requeue_cursor.rowcount
 
 
 #: Process-wide queue, shared by the API, the CLI, and the worker.

@@ -51,7 +51,7 @@ def _scheduled_eval_job() -> None:
 
 def _accuracy(run: EvalRun) -> float | None:
     """Passed fraction, or None for a run with no cases (never divide by zero)."""
-    if run.total_cases <= 0:
+    if run.status != "completed" or run.total_cases <= 0:
         return None
     return run.passed_count / run.total_cases
 
@@ -198,23 +198,27 @@ class EvalScheduler:
         failed = 0
 
         for tenant in tenants:
-            if not self.storage.list_eval_cases(limit=1, tenant_id=tenant.tenant_id):
-                continue
-
-            previous = self._latest_completed_run(tenant.tenant_id)
-            previous_accuracy = _accuracy(previous) if previous is not None else None
-
-            # One tenant's failure must not abort the others. Before the eval was
-            # split per tenant this could not happen — a single run either worked
-            # or the whole tick failed — so an exception (a provider 500, a
-            # malformed case) would now silently stop every later tenant from
-            # being evaluated. The tick as a whole still succeeds, because the
-            # next tenant is independent work.
+            # Tenant-specific reads and evaluations can fail independently.
             try:
+                if not self.storage.list_eval_cases(limit=1, tenant_id=tenant.tenant_id):
+                    continue
+
+                previous = self._latest_completed_run(tenant.tenant_id)
+                previous_accuracy = _accuracy(previous) if previous is not None else None
                 run = await run_eval(tenant_id=tenant.tenant_id)
                 if run is None:
                     # The cases disappeared between the check and the run, or the
                     # run produced nothing; the next tick can retry.
+                    continue
+
+                if run.status != "completed":
+                    failed += 1
+                    logger.warning(
+                        "Scheduled eval %s for tenant %s ended with status %s",
+                        run.run_id,
+                        tenant.tenant_id,
+                        run.status,
+                    )
                     continue
 
                 evaluated += 1
@@ -268,7 +272,7 @@ class EvalScheduler:
         produced bogus regression alerts before the runs were split.
         """
         for run in self.storage.list_eval_runs(limit=10, tenant_id=tenant_id):
-            if run.total_cases > 0:
+            if _accuracy(run) is not None:
                 return run
         return None
 
@@ -296,7 +300,7 @@ class EvalScheduler:
             # difference is at least 1e-6; 10 decimal places only erases
             # representation error.
             regression = round(previous_accuracy - current_accuracy, 10)
-            if regression >= self.settings.alert_regression_threshold:
+            if regression > 0 and regression >= self.settings.alert_regression_threshold:
                 alerts.append(
                     {
                         "alert_type": "eval_regression",

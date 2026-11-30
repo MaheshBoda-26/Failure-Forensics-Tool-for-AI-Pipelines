@@ -17,7 +17,7 @@ import typer
 from forensics.analyzer_simple import analyze_trace
 from forensics.auth import AuthManager
 from forensics.config import get_settings, validate_startup
-from forensics.documents import is_valid_doc_id, resolve_document_text
+from forensics.documents import is_valid_doc_id, persist_document_revision, resolve_document_text
 from forensics.llm import QuotaExhaustedError, RateLimitError, using_llm_client
 from forensics.models import DEFAULT_TENANT_ID, Document, DocumentType, FailureCategory
 from forensics.pipeline import Pipeline
@@ -186,6 +186,9 @@ def run(doc_path: Path) -> None:
                 result = await pipeline.run(doc, document_id=doc_path.stem)
                 storage = get_storage()
                 assert ctx.trace is not None
+                ctx.trace.document_revision_id = persist_document_revision(
+                    doc_path.stem, doc.content, DEFAULT_TENANT_ID
+                )
                 # Diagnose the unredacted trace, then persist (save_trace redacts
                 # in place when PII_REDACTION_ENABLED is on).
                 if expected_type:
@@ -298,7 +301,8 @@ def validate_dataset(
 def demo() -> None:
     """Run the pipeline on all 15 documents and print summary."""
     _setup()
-    dataset_dir = get_settings().dataset_dir
+    settings = get_settings()
+    dataset_dir = settings.dataset_dir
     labels_path = dataset_dir / "labels.json"
     if not labels_path.exists():
         typer.secho("labels.json not found", fg=typer.colors.RED, err=True)
@@ -346,6 +350,9 @@ def demo() -> None:
                         await asyncio.sleep(wait)
 
                 assert ctx.trace is not None
+                ctx.trace.document_revision_id = persist_document_revision(
+                    doc_id, doc.content, DEFAULT_TENANT_ID
+                )
                 # Analyze and persist the diagnosis so analytics, the eval
                 # loop and the UI have a real root cause per trace.
                 # Previously the demo saved traces but never analyzed them,
@@ -388,7 +395,8 @@ def demo() -> None:
 
                 # Pace the batch: the provider's per-minute budget is shared,
                 # and a 15-document run at full speed reliably trips it.
-                await asyncio.sleep(_DEMO_INTER_DOCUMENT_DELAY_S)
+                if not settings.dry_run:
+                    await asyncio.sleep(_DEMO_INTER_DOCUMENT_DELAY_S)
 
         # Summary
         total = len(results)
@@ -409,7 +417,7 @@ def demo() -> None:
         # replays them by construction. A real model is not given those faults,
         # so scoring it against them reports its *behaviour*, not the analyzer's
         # accuracy; `benchmark-analyzer` is the tool that measures the analyzer.
-        if get_settings().dry_run:
+        if settings.dry_run:
             seeded = [r for r in results if r["should_fail"]]
             step_hits = sum(1 for r in seeded if r["root_cause_step"] == r["failure_step"])
             cat_hits = sum(1 for r in seeded if r["root_cause_category"] == r["failure_category"])
@@ -439,6 +447,8 @@ def eval_command() -> None:
     run = asyncio.run(run_eval())
     if run:
         print_eval_results(run.run_id)
+        if run.status != "completed":
+            raise typer.Exit(code=1)
 
 
 @app.command(name="eval-run")
@@ -1024,9 +1034,12 @@ def queue_enqueue(
     file: Annotated[Path, typer.Option("--file", exists=True, dir_okay=False)],
     doc_id: str = typer.Option(None, "--doc-id", help="Document id (defaults to the file stem)"),
     expected: str = typer.Option(None, "--expected", help="Expected document type (ground truth)"),
-    priority: int = typer.Option(0, "--priority", help="Higher runs first"),
+    priority: int = typer.Option(
+        0, "--priority", min=-(2**31), max=2**31 - 1, help="Higher runs first"
+    ),
 ) -> None:
     """Queue a document for asynchronous processing."""
+    from forensics.config import get_operational_settings
     from forensics.queue import get_queue
 
     expected_type: str | None = None
@@ -1055,14 +1068,25 @@ def queue_enqueue(
         )
         raise typer.Exit(code=1)
 
+    settings = get_operational_settings()
+    try:
+        doc_text = file.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        typer.secho("Document could not be read.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+    revision_id = persist_document_revision(resolved_doc_id, doc_text, DEFAULT_TENANT_ID)
+    if revision_id is None:
+        typer.secho("Document is empty or could not be saved.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    payload = {
+        "doc_id": resolved_doc_id,
+        "document_revision_id": revision_id,
+        "expected_type": expected_type,
+    }
+    if settings.queue_payload_mode == "inline":
+        payload["doc_text"] = doc_text
     job = get_queue().enqueue(
-        DEFAULT_TENANT_ID,
-        {
-            "doc_id": resolved_doc_id,
-            "doc_text": file.read_text(),
-            "expected_type": expected_type,
-        },
-        priority=priority,
+        DEFAULT_TENANT_ID, payload, priority=priority, max_attempts=settings.queue_max_attempts
     )
     typer.secho(f"Queued job {job.job_id} for {resolved_doc_id}", fg=typer.colors.GREEN, err=True)
     typer.echo(job.job_id)

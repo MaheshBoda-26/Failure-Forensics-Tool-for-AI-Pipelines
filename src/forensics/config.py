@@ -379,6 +379,13 @@ class Settings(BaseSettings):
     )
 
     # --- Rate limiting ---
+    request_max_body_bytes: int = Field(
+        default=12 * 1024 * 1024, ge=1, description="Maximum HTTP request body in bytes"
+    )
+    pre_auth_requests_per_minute: int = Field(
+        default=120, ge=1, description="Pre-authentication requests per minute per client"
+    )
+    pre_auth_burst: int = Field(default=20, ge=0, description="Extra pre-authentication burst")
     rate_limit_enabled: bool = Field(
         default=False,
         description="Enable per-tenant rate limiting (RATE_LIMIT_ENABLED)",
@@ -839,9 +846,10 @@ def validate_startup() -> None:
                 rounds=settings.auth_bcrypt_rounds,
             )
             tenant_count = len(manager.list_tenants())
-        except Exception:
-            # Storage not yet initialised or unreadable: do not fail startup on
-            # an instrumentation check. Tenant counting is best-effort here.
+        except Exception as exc:
+            if settings.auth_off_multi_tenant_policy == "refuse":
+                raise ValueError("Cannot verify tenant isolation with AUTH_ENABLED=false") from exc
+            # The warning policy permits startup when tenant counting is unavailable.
             tenant_count = 0
         if tenant_count > 1:
             message = (

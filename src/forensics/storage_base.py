@@ -187,6 +187,9 @@ class StorageBase(ABC):
         failed_count: int | None = None,
         total_cases: int | None = None,
         tenant_id: str | None = None,
+        *,
+        errored_count: int | None = None,
+        error_code: str | None = None,
     ) -> None:
         """Update eval run completion status."""
         ...

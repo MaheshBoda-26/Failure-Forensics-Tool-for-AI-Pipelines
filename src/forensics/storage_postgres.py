@@ -326,6 +326,8 @@ class PostgresStorage(StorageBase):
                     total_cases INTEGER DEFAULT 0,
                     passed_count INTEGER DEFAULT 0,
                     failed_count INTEGER DEFAULT 0,
+                    errored_count INTEGER NOT NULL DEFAULT 0,
+                    error_code TEXT,
                     tenant_id TEXT NOT NULL DEFAULT 'default'
                 )
                 """
@@ -470,10 +472,6 @@ class PostgresStorage(StorageBase):
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_job_queue_tenant ON job_queue(tenant_id)"
             )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_job_queue_claim_expires "
-                "ON job_queue(claim_expires_at)"
-            )
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_prefix ON api_keys(prefix)")
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id)"
@@ -505,7 +503,16 @@ class PostgresStorage(StorageBase):
                 "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS scopes TEXT NOT NULL DEFAULT '*'"
             )
             await conn.execute(
+                "ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS "
+                "errored_count INTEGER NOT NULL DEFAULT 0"
+            )
+            await conn.execute("ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS error_code TEXT")
+            await conn.execute(
                 "ALTER TABLE job_queue ADD COLUMN IF NOT EXISTS claim_expires_at TIMESTAMPTZ"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_queue_claim_expires "
+                "ON job_queue(claim_expires_at)"
             )
 
             # Default tenant
@@ -1087,8 +1094,8 @@ class PostgresStorage(StorageBase):
                 """
                 INSERT INTO eval_runs
                 (run_id, pipeline_version, prompt_versions, started_at, completed_at,
-                 total_cases, passed_count, failed_count, tenant_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 total_cases, passed_count, failed_count, tenant_id, errored_count, error_code)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 """,
                 run.run_id,
                 run.pipeline_version,
@@ -1099,6 +1106,8 @@ class PostgresStorage(StorageBase):
                 run.passed_count,
                 run.failed_count,
                 run.tenant_id,
+                run.errored_count,
+                run.error_code,
             )
         return run
 
@@ -1110,14 +1119,17 @@ class PostgresStorage(StorageBase):
         failed_count: int | None = None,
         total_cases: int | None = None,
         tenant_id: str | None = None,
+        *,
+        errored_count: int | None = None,
+        error_code: str | None = None,
     ) -> None:
         """Update eval run completion status."""
         if completed_at is None:
             completed_at = datetime.now(UTC)
 
-        updates = ["completed_at = $1"]
-        params: list[Any] = [completed_at]
-        param_num = 2
+        updates = ["completed_at = $1", "error_code = $2"]
+        params: list[Any] = [completed_at, error_code]
+        param_num = 3
 
         if total_cases is not None:
             updates.append(f"total_cases = ${param_num}")
@@ -1130,6 +1142,10 @@ class PostgresStorage(StorageBase):
         if failed_count is not None:
             updates.append(f"failed_count = ${param_num}")
             params.append(failed_count)
+            param_num += 1
+        if errored_count is not None:
+            updates.append(f"errored_count = ${param_num}")
+            params.append(errored_count)
             param_num += 1
 
         where = f"WHERE run_id = ${param_num}"
@@ -1324,10 +1340,20 @@ class PostgresStorage(StorageBase):
         failed_count: int | None = None,
         total_cases: int | None = None,
         tenant_id: str | None = None,
+        *,
+        errored_count: int | None = None,
+        error_code: str | None = None,
     ) -> None:
         return self._run_coro(
             self._async_update_eval_run(
-                run_id, completed_at, passed_count, failed_count, total_cases, tenant_id
+                run_id,
+                completed_at,
+                passed_count,
+                failed_count,
+                total_cases,
+                tenant_id,
+                errored_count=errored_count,
+                error_code=error_code,
             )
         )
 

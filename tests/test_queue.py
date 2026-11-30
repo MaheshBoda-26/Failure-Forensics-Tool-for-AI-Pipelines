@@ -23,7 +23,7 @@ from forensics import api
 from forensics import queue as queue_module
 from forensics.cli import app as cli_app
 from forensics.config import reset_settings
-from forensics.documents import store_document
+from forensics.documents import read_document_revision, store_document
 from forensics.models import DEFAULT_TENANT_ID, Document
 from forensics.queue import Job, JobQueue, JobStatus
 from forensics.storage import Storage
@@ -219,7 +219,7 @@ def reference_queue_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 def test_reference_mode_enqueues_without_document_text(
     api_state: Storage, queue: JobQueue, reference_queue_env: None
 ) -> None:
-    """The job row carries only {doc_id, expected_type}: no doc_text at rest."""
+    """The job row carries an exact revision reference with no document text."""
     response = TestClient(api.app).post(
         "/pipeline/run",
         json={"doc_id": "invoice_001", "doc_text": DOC_TEXT, "expected_type": "invoice"},
@@ -228,7 +228,15 @@ def test_reference_mode_enqueues_without_document_text(
     job_id = response.json()["job_id"]
     job = queue.get_job(job_id)
     assert job is not None
-    assert job.payload == {"doc_id": "invoice_001", "expected_type": "invoice"}
+    assert job.payload.keys() == {"doc_id", "expected_type", "document_revision_id"}
+    assert job.payload["doc_id"] == "invoice_001"
+    assert job.payload["expected_type"] == "invoice"
+    assert (
+        read_document_revision(
+            "invoice_001", job.payload["document_revision_id"], DEFAULT_TENANT_ID
+        )
+        == DOC_TEXT
+    )
     assert "doc_text" not in job.payload
 
     # The raw SQLite row, too: no document text at rest in the queue.
@@ -239,7 +247,7 @@ def test_reference_mode_enqueues_without_document_text(
         conn.close()
     assert row is not None
     stored = json.loads(row[0])
-    assert stored == {"doc_id": "invoice_001", "expected_type": "invoice"}
+    assert stored == job.payload
     assert "doc_text" not in stored
 
 
@@ -566,7 +574,7 @@ def test_a_failing_job_does_not_stop_the_worker(storage: Storage, queue: JobQueu
     assert processed == 2
     assert queue.get_job(broken.job_id).status is JobStatus.DEAD  # type: ignore[union-attr]
     error = queue.get_job(broken.job_id).error  # type: ignore[union-attr]
-    assert error is not None and "KeyError" in error
+    assert error is not None and "not resolvable" in error
     assert queue.get_job(good.job_id).status is JobStatus.COMPLETED  # type: ignore[union-attr]
 
 

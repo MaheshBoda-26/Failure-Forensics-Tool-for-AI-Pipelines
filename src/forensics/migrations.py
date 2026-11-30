@@ -45,6 +45,7 @@ _COLUMN_ADDITIONS: dict[str, dict[str, str]] = {
         # silently breaks a key that is already in a deployment's CI.
         "scopes": "TEXT NOT NULL DEFAULT '*'",
     },
+    "eval_runs": {"errored_count": "INTEGER NOT NULL DEFAULT 0", "error_code": "TEXT"},
 }
 
 _AUTH_TABLE_STATEMENTS: tuple[str, ...] = (

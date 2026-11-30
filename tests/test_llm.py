@@ -706,7 +706,7 @@ def test_estimate_call_cost_uses_prompt_length_and_output_budget(tmp_path: Path)
         transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={})),
     )
     model = _model(price_in_per_1m=1.0, price_out_per_1m=2.0)
-    messages = [{"role": "user", "content": "x" * 4000}]
+    messages = [{"role": "user", "content": "é" * 2000}]
 
-    # 4000 chars / 4 = 1000 prompt tokens at $1/1M, plus 2000 output at $2/1M.
-    assert client.estimate_call_cost(model, messages, 2000) == pytest.approx(0.001 + 0.004)
+    # UTF-8 bytes plus framing at $1/1M, and 2000 output tokens at $2/1M.
+    assert client.estimate_call_cost(model, messages, 2000) == pytest.approx(0.004032 + 0.004)

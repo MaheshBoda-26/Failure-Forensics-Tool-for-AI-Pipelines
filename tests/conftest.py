@@ -11,10 +11,9 @@ complete, obviously-fake model configuration. Only the API key used to be
 required, which made `pytest` on a fresh clone fail across every module that
 constructs `Settings` with `ValidationError: pipeline_model.model_id is empty`.
 
-The working directory is deliberately NOT changed: `.env` and the dataset are
-resolved relative to it. Only the output paths and the model/credential
-configuration are redirected, via the env vars pydantic-settings maps onto
-`Settings`.
+The dataset still resolves relative to the working directory. Offline tests
+ignore the developer's dotenv file so local deployment settings and credentials
+cannot change test behavior.
 """
 
 from collections.abc import Iterator
@@ -59,16 +58,22 @@ def isolated_data_dir(
     monkeypatch.setenv("SPEND_FILE", str(data_dir / "spend.json"))
     monkeypatch.setenv("SCHEDULER_DB_PATH", str(data_dir / "scheduler.db"))
 
+    from forensics.config import Settings, reset_settings
+    from forensics.rate_limit import reset_rate_limiter
+    from forensics.storage import reset_storage
+
     if request.node.get_closest_marker("live") is None:
+        monkeypatch.setitem(Settings.model_config, "env_file", None)
+        if request.node.get_closest_marker("postgres") is None:
+            monkeypatch.delenv("DATABASE_URL", raising=False)
         for key, value in _TEST_MODEL_ENV.items():
             monkeypatch.setenv(key, value)
 
     # Settings is a cached singleton; drop any instance built before this ran.
-    from forensics.config import reset_settings
-    from forensics.storage import reset_storage
-
     reset_settings()
     reset_storage()
+    reset_rate_limiter()
     yield tmp_path
+    reset_rate_limiter()
     reset_storage()
     reset_settings()

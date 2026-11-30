@@ -12,6 +12,19 @@ from forensics.llm import NIMClient
 from tests import test_live as live_smoke
 
 
+def test_live_smoke_ignores_credentials_for_other_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FORENSICS_LIVE_API_KEY", "sk-test-placeholder")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test-placeholder")
+    monkeypatch.setattr(
+        live_smoke,
+        "dotenv_values",
+        lambda _path: {"NVIDIA_API_KEY": "sk-test-placeholder"},  # pragma: allowlist secret
+    )
+    assert live_smoke._real_api_key() is None
+
+
 async def test_live_smoke_persists_a_redacted_and_priced_trace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

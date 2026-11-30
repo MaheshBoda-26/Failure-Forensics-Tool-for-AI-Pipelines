@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -265,6 +266,29 @@ def test_eval_case_run_and_result_round_trip(storage: object) -> None:
     results = st.get_eval_results_for_run(run.run_id, tenant_id="acme")  # type: ignore[attr-defined]
     assert len(results) == 1
     assert results[0].details == {"reason": "ok"}
+
+    completed_at = datetime.now(UTC)
+    st.update_eval_run(  # type: ignore[attr-defined]
+        run.run_id,
+        total_cases=2,
+        passed_count=1,
+        failed_count=0,
+        errored_count=1,
+        completed_at=completed_at,
+        tenant_id="acme",
+    )
+    reloaded = st.get_eval_run(run.run_id, tenant_id="acme")  # type: ignore[attr-defined]
+    assert reloaded is not None and reloaded.status == "completed_with_errors"
+    assert reloaded.errored_count == 1
+    st.update_eval_run(  # type: ignore[attr-defined]
+        run.run_id,
+        completed_at=completed_at,
+        error_code="eval_failed",
+        tenant_id="acme",
+    )
+    reloaded = st.get_eval_run(run.run_id, tenant_id="acme")  # type: ignore[attr-defined]
+    assert reloaded is not None and reloaded.status == "failed"
+    assert reloaded.error_code == "eval_failed"
 
 
 # ─── Auth: tenants and keys ─────────────────────────────────────────────────

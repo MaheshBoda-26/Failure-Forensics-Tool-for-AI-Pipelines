@@ -974,17 +974,11 @@ def analyze_trace(trace: Trace, document_text: str, expected_type: str | None = 
                 except Exception:
                     prior_run_cost = 0.0
                 async with using_llm_client() as client:
-                    tracker = getattr(client, "spend_tracker", None)
-                    run_spend_var = getattr(tracker, "_run_spend", None)
-                    token = run_spend_var.set(prior_run_cost) if run_spend_var is not None else None
-                    try:
-                        return await client.judge_analyze(
-                            trace_data=trace.model_dump(mode="json"),
-                            document_text=document_text,
-                        )
-                    finally:
-                        if token is not None and run_spend_var is not None:
-                            run_spend_var.reset(token)
+                    return await client.judge_analyze(
+                        trace_data=trace.model_dump(mode="json"),
+                        document_text=document_text,
+                        prior_run_cost_usd=prior_run_cost,
+                    )
 
             import asyncio
 

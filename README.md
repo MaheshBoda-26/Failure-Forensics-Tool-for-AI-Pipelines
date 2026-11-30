@@ -279,8 +279,8 @@ for this browser.
 | `GET` | `/traces/{id}/diagnosis` | Latest diagnosis |
 | `POST` | `/diagnoses/{id}/confirm` | Confirm or override (category, step, reason) |
 | `GET` | `/eval/cases`, `/eval/runs`, `/eval/runs/{id}/results` | Eval history |
-| `POST` | `/eval/run` | Trigger an eval run |
-| `GET` | `/jobs`, `/jobs/{id}` | Queue status |
+| `POST` | `/eval/run` | Trigger an eval run and report scored cases and execution errors |
+| `GET` | `/jobs`, `/jobs/{id}` | Public queue status, safe result fields, and generic failure messages |
 | `GET` | `/analytics` | Aggregated reliability snapshot |
 | `GET`, `POST` | `/analytics/benchmark` | Fault-injection scorecard across clean baselines |
 | `GET` | `/scheduler/status` | Schedule, next run, recent runs |
@@ -352,7 +352,7 @@ Everything is environment-driven; `.env.example` documents every setting.
 | Auth | `AUTH_ENABLED`, `AUTH_API_KEY_PREFIX`, `AUTH_BCRYPT_ROUNDS`, `AUTH_KEY_TTL_DAYS`, `AUTH_OFF_MULTI_TENANT_POLICY` |
 | Scheduling | `EVAL_SCHEDULE`, `EVAL_SCHEDULE_TIMEZONE`, `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_SECRET`, `ALERT_REGRESSION_THRESHOLD` |
 | Queue | `QUEUE_ENABLED`, `QUEUE_WORKER_CONCURRENCY`, `QUEUE_POLL_INTERVAL`, `QUEUE_JOB_TTL`, `QUEUE_STALL_TIMEOUT`, `QUEUE_PAYLOAD_MODE`, `QUEUE_MAX_INFLIGHT_PER_TENANT`, `QUEUE_MAX_ATTEMPTS`, `QUEUE_DEAD_LETTER_ENABLED` |
-| Rate Limiting | `RATE_LIMIT_ENABLED`, `RATE_LIMIT_REQUESTS_PER_MINUTE`, `RATE_LIMIT_BURST` |
+| Request limits | `REQUEST_MAX_BODY_BYTES`, `PRE_AUTH_REQUESTS_PER_MINUTE`, `PRE_AUTH_BURST`, `RATE_LIMIT_ENABLED`, `RATE_LIMIT_REQUESTS_PER_MINUTE`, `RATE_LIMIT_BURST` |
 | Cost guard | `SPEND_CAP_PER_RUN_USD`, `SPEND_CAP_GLOBAL_USD`, `SPEND_PREFLIGHT_ENABLED` |
 | Database | `DATABASE_URL` (PostgreSQL), `PG_POOL_MIN`, `PG_POOL_MAX` |
 | Observability | `OTEL_EXPORTER`, `OTEL_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_SAMPLING_RATE` |
@@ -377,7 +377,7 @@ fails immediately instead of at the first request.
 | Job Reaper | `QUEUE_STALL_TIMEOUT=300` | Auto-reclaim stalled jobs from crashed workers |
 | Queue fairness | `QUEUE_MAX_INFLIGHT_PER_TENANT` | Per-tenant cap on concurrently running jobs; one tenant can't starve the queue |
 | Dead letter | `QUEUE_MAX_ATTEMPTS`, `QUEUE_DEAD_LETTER_ENABLED` | Jobs that exhaust retries move to `dead` instead of retrying forever |
-| Prompt templates | `QUEUE_PAYLOAD_MODE=reference` | Store only `{doc_id, expected_type}` in the queue; worker resolves text at claim time |
+| Queue references | `QUEUE_PAYLOAD_MODE=reference` | Queue an immutable document revision without storing document text in the queue row |
 | Prompt archive | (automatic) | Prompt templates archived per version; `forensics prompts list/show` |
 | Rate Limiting | `RATE_LIMIT_ENABLED=true` | Per-tenant token bucket with 429 + `Retry-After` |
 | API Key Expiry | `AUTH_KEY_TTL_DAYS=90` | Keys auto-expire after configured days |
