@@ -5,17 +5,17 @@ export const STEP_ORDER = ["intake", "extraction", "classification", "summarizat
 export type StepName = (typeof STEP_ORDER)[number];
 
 export const STEP_LABEL: Record<string, string> = {
-  intake: "Intake",
-  extraction: "Extraction",
-  classification: "Classification",
-  summarization: "Summarization",
+  intake: "Prepare document",
+  extraction: "Find key details",
+  classification: "Identify document type",
+  summarization: "Write summary",
 };
 
 export const STEP_BLURB: Record<string, string> = {
-  intake: "Normalize and validate",
-  extraction: "Pull grounded entities",
-  classification: "Map to a document type",
-  summarization: "Synthesize the result",
+  intake: "Get the text ready to check",
+  extraction: "Find names, dates, and amounts in the text",
+  classification: "Decide whether it is an invoice, a report, or another type",
+  summarization: "Summarize what the document says",
 };
 
 /** A trace failed when the run errored *or* its diagnosis blames a step. */
@@ -31,6 +31,19 @@ export function stepIndex(name: string | null | undefined): number {
 export function stepLabel(name: string | null | undefined): string {
   if (!name) return "—";
   return STEP_LABEL[name.toLowerCase()] ?? name;
+}
+
+const SAMPLE_DOCUMENT_TYPES: Record<string, string> = {
+  invoice: "Invoice",
+  contract: "Contract",
+  report: "Report",
+  correspondence: "Letter",
+  mixed: "Mixed document",
+};
+
+export function documentLabel(id: string): string {
+  const sample = /^(invoice|contract|report|correspondence|mixed)_(\d{3})$/.exec(id);
+  return sample ? `${SAMPLE_DOCUMENT_TYPES[sample[1]]} ${Number(sample[2])}` : id;
 }
 
 export function formatMs(ms: number | null | undefined): string {

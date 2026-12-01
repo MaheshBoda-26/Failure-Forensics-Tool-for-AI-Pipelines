@@ -90,8 +90,8 @@ describe("TraceDetailView empty state", () => {
       />,
     );
 
-    screen.getByText("This trace has no recorded stages.");
-    expect(screen.getByRole("button", { name: /Back to traces/ })).toBeDefined();
+    screen.getByText("No steps were recorded for this run.");
+    expect(screen.getByRole("button", { name: /Back to runs/ })).toBeDefined();
   });
 
   it("renders the stage payload panel when spans are present", () => {
@@ -108,15 +108,15 @@ describe("TraceDetailView empty state", () => {
     );
 
     // The non-empty path renders the TraceSpine and stage-payload panels.
-    screen.getByText(/Stage payload/);
-    expect(screen.queryByText(/This trace has no spans/)).toBeNull();
+    screen.getByText(/Technical details/);
+    expect(screen.queryByText(/No steps were recorded/)).toBeNull();
   });
 });
 
 it.each(["raw_response", "output_json"] as const)("shows malformed %s as text", (field) => {
   const malformed = { ...span, raw_response: "", [field]: "Incomplete model output: {" };
   render(<TraceDetailView trace={{ ...baseTrace, spans: [malformed] }} diagnosis={null} onRefreshTrace={vi.fn()} />);
-  fireEvent.click(screen.getByText(/Stage payload/));
+  fireEvent.click(screen.getByText(/Technical details/));
   expect(screen.getByText(/Incomplete model output/)).toBeDefined();
 });
 
@@ -126,12 +126,12 @@ it("reports diagnosis errors before retrying and refreshes the successful result
     .mockResolvedValueOnce(diagnosis);
   const refresh = vi.fn().mockResolvedValue(undefined);
   render(<TraceDetailView trace={{ ...baseTrace, spans: [span] }} diagnosis={null} onRefreshTrace={refresh} />);
-  const button = screen.getByRole("button", { name: "Run diagnosis" });
+  const button = screen.getByRole("button", { name: "Check this run" });
   fireEvent.click(button);
-  expect(await screen.findByText("Could not run diagnosis: Analyzer unavailable")).toBeDefined();
+  expect(await screen.findByText("Could not check this run. Please try again.")).toBeDefined();
   expect(refresh).not.toHaveBeenCalled();
   fireEvent.click(button);
-  expect(await screen.findByText("Diagnosis complete.")).toBeDefined();
+  expect(await screen.findByText("Checks complete.")).toBeDefined();
   expect(run).toHaveBeenCalledWith(baseTrace.trace_id);
   expect(refresh).toHaveBeenCalledOnce();
 });
@@ -142,18 +142,32 @@ it("preserves the selected override stage and category across a failed save", as
     .mockResolvedValueOnce(diagnosis);
   const refresh = vi.fn().mockResolvedValue(undefined);
   render(<TraceDetailView trace={{ ...baseTrace, spans: [span] }} diagnosis={diagnosis} onRefreshTrace={refresh} />);
-  fireEvent.click(screen.getByRole("button", { name: "Override" }));
-  const menu = within(screen.getByRole("menu", { name: "Override category" }));
-  fireEvent.change(menu.getByRole("combobox", { name: "Failing stage" }), { target: { value: "classification" } });
-  const category = menu.getByRole("menuitem", { name: "misclassification" });
+  fireEvent.click(screen.getByRole("button", { name: "Correct finding" }));
+  const menu = within(screen.getByRole("menu", { name: "Correct finding" }));
+  fireEvent.change(menu.getByRole("combobox", { name: "Step with the problem" }), { target: { value: "classification" } });
+  const category = menu.getByRole("menuitem", { name: "Wrong document type" });
   fireEvent.click(category);
-  expect(await screen.findByText("Could not override: Save unavailable")).toBeDefined();
+  expect(await screen.findByText("Could not save the correction. Please try again.")).toBeDefined();
   expect(refresh).not.toHaveBeenCalled();
   fireEvent.click(category);
-  expect(await screen.findByText("Override saved: misclassification at Classification.")).toBeDefined();
+  expect(await screen.findByText("Correction saved. Wrong document type in “Identify document type”.")).toBeDefined();
   expect(save).toHaveBeenLastCalledWith(
     diagnosis.diagnosis_id, true, "misclassification", "Manual override from the trace inspector", "classification",
   );
   expect(refresh).toHaveBeenCalledOnce();
-  expect(screen.queryByRole("menu", { name: "Override category" })).toBeNull();
+  expect(screen.queryByRole("menu", { name: "Correct finding" })).toBeNull();
+});
+
+it("explains the issue and the missing detail in everyday language", () => {
+  const finding = {
+    ...diagnosis,
+    evidence_chain: ["Entity 'INV-002' (reference) NOT found in document (hallucination)"],
+  };
+
+  render(<TraceDetailView trace={{ ...baseTrace, spans: [span] }} diagnosis={finding} onRefreshTrace={vi.fn()} />);
+
+  expect(screen.getByText("Where it went wrong")).toBeDefined();
+  expect(screen.getByText("Details not in the document")).toBeDefined();
+  expect(screen.getByText("“INV-002” does not appear in the document.")).toBeDefined();
+  expect(screen.queryByText(/hallucination/)).toBeNull();
 });

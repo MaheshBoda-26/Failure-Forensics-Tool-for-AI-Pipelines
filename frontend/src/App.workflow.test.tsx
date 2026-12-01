@@ -38,13 +38,13 @@ function mockApi(handlers: Record<string, () => Response | Promise<Response>>) {
 
 async function openDocumentRunner() {
   render(<App />);
-  await screen.findByText("Offline sample mode");
-  fireEvent.click(within(screen.getByRole("banner")).getByRole("button", { name: "Run document" }));
-  return within(screen.getByRole("dialog", { name: "Run document" }));
+  await screen.findByText("Using saved examples");
+  fireEvent.click(within(screen.getByRole("banner")).getByRole("button", { name: "Check a document" }));
+  return within(screen.getByRole("dialog", { name: "Check a document" }));
 }
 
 function submitDocument(runner: ReturnType<typeof within>) {
-  fireEvent.click(runner.getByRole("button", { name: "Run & diagnose" }));
+  fireEvent.click(runner.getByRole("button", { name: "Check this document" }));
 }
 
 async function tick(milliseconds: number) {
@@ -90,18 +90,18 @@ it("validates custom text, normalizes the submitted ID, and opens the finished t
   fireEvent.change(runner.getByRole("combobox", { name: "Document" }), { target: { value: "" } });
   fireEvent.change(runner.getByRole("textbox", { name: "Text" }), { target: { value: "   " } });
   submitDocument(runner);
-  expect(runner.getByRole("alert").textContent).toBe("Document text cannot be empty.");
+  expect(runner.getByRole("alert").textContent).toBe("Add some text to check.");
   expect(request.mock.calls.some(([path]) => path === "/pipeline/run")).toBe(false);
 
-  fireEvent.click(runner.getByText("Settings"));
-  fireEvent.change(runner.getByRole("textbox", { name: "Document ID" }), { target: { value: " Invoice 12 " } });
+  fireEvent.click(runner.getByText("Optional settings"));
+  fireEvent.change(runner.getByRole("textbox", { name: "Document label" }), { target: { value: " Invoice 12 " } });
   fireEvent.change(runner.getByRole("textbox", { name: "Text" }), { target: { value: " Invoice total: $12. " } });
   submitDocument(runner);
 
   const selected = await screen.findByRole("button", { name: /document_finished/ });
   expect(selected.getAttribute("aria-current")).toBe("true");
   expect(window.location.hash).toBe("#/traces/finished");
-  expect(screen.queryByRole("dialog", { name: "Run document" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "Check a document" })).toBeNull();
   const [, options] = request.mock.calls.find(([path]) => path === "/pipeline/run")!;
   expect(JSON.parse(options?.body as string)).toEqual({
     doc_id: "Invoice_12",
@@ -129,12 +129,12 @@ it("polls queued and running jobs until the result is ready", async () => {
   submitDocument(runner);
   await tick(1000);
   expect(poll).toHaveBeenCalledTimes(2);
-  expect((runner.getByRole("button", { name: "Close document runner" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((runner.getByRole("button", { name: "Close document form" }) as HTMLButtonElement).disabled).toBe(true);
   await tick(500);
   expect(poll).toHaveBeenCalledTimes(3);
   expect(screen.getByRole("button", { name: /document_worker_result/ }).getAttribute("aria-current")).toBe("true");
   expect(window.location.hash).toBe("#/traces/worker_result");
-  expect(screen.queryByRole("dialog", { name: "Run document" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "Check a document" })).toBeNull();
 });
 
 it("continues polling through network and service failures without resubmitting the document", async () => {
@@ -157,7 +157,7 @@ it("continues polling through network and service failures without resubmitting 
   await tick(500);
   expect(submit).toHaveBeenCalledOnce();
   expect(window.location.hash).toBe("#/traces/recovered_job");
-  expect(screen.queryByRole("dialog", { name: "Run document" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "Check a document" })).toBeNull();
 });
 
 it("stops polling immediately when the job is no longer available", async () => {
@@ -170,14 +170,14 @@ it("stops polling immediately when the job is no longer available", async () => 
   vi.useFakeTimers();
   submitDocument(runner);
   await tick(1500);
-  expect(runner.getByRole("alert").textContent).toMatch(/404.*Job not found/);
+  expect(runner.getByRole("alert").textContent).toBe("This check is no longer available. Start it again.");
   expect(poll).toHaveBeenCalledOnce();
 });
 
 it.each([
-  { status: "failed", error: "Worker could not process the document", message: "Worker could not process the document" },
-  { status: "dead", error: null, message: "Job job-1 dead." },
-])("shows the $status job error and allows resubmission", async ({ status, error, message }) => {
+  { status: "failed", error: "Worker could not process the document" },
+  { status: "dead", error: null },
+])("shows a clear message when a check stops as $status and allows resubmission", async ({ status, error }) => {
   const poll = vi.fn(() => Response.json({ status, error }));
   mockApi({
     "/pipeline/run": () => Response.json({ status: "queued", job_id: "job-1" }, { status: 202 }),
@@ -187,8 +187,8 @@ it.each([
   vi.useFakeTimers();
   submitDocument(runner);
   await tick(500);
-  expect(runner.getByRole("alert").textContent).toBe(message);
-  expect((runner.getByRole("button", { name: "Run & diagnose" }) as HTMLButtonElement).disabled).toBe(false);
+  expect(runner.getByRole("alert").textContent).toBe("We couldn’t check the document. Please try again.");
+  expect((runner.getByRole("button", { name: "Check this document" }) as HTMLButtonElement).disabled).toBe(false);
   await tick(1000);
   expect(poll).toHaveBeenCalledTimes(1);
 });
@@ -204,11 +204,11 @@ it("stops polling after the wait limit and shows where to refresh", async () => 
   submitDocument(runner);
   await tick(10_000);
   expect(poll).toHaveBeenCalledTimes(20);
-  expect(screen.getByText("Document queued. Refresh Traces to check for the result.")).toBeDefined();
-  expect(screen.getByRole("button", { name: "Refresh traces" })).toBeDefined();
+  expect(screen.getByText("Your document is still being checked. Refresh Runs to see the result.")).toBeDefined();
+  expect(screen.getByRole("button", { name: "Refresh runs" })).toBeDefined();
   expect(window.location.hash).toBe("#/traces");
   fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-  expect(screen.queryByText("Document queued. Refresh Traces to check for the result.")).toBeNull();
+  expect(screen.queryByText("Your document is still being checked. Refresh Runs to see the result.")).toBeNull();
 });
 
 it("keeps the document runner open after an API rejection and can retry successfully", async () => {
@@ -218,10 +218,10 @@ it("keeps the document runner open after an API rejection and can retry successf
   mockApi({ "/pipeline/run": run, "/traces": () => Response.json([trace("recovered")]) });
   const runner = await openDocumentRunner();
   submitDocument(runner);
-  expect((await runner.findByRole("alert")).textContent).toMatch(/503.*Provider unavailable/);
+  expect((await runner.findByRole("alert")).textContent).toBe("We couldn’t check the document. Please try again.");
   submitDocument(runner);
   await screen.findByRole("button", { name: /document_recovered/ });
-  expect(screen.queryByRole("dialog", { name: "Run document" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "Check a document" })).toBeNull();
   expect(run).toHaveBeenCalledTimes(2);
 });
 
@@ -236,19 +236,19 @@ it("recovers the trace list after an outage and combines search with failure fil
     ]));
   mockApi({ "/traces": list });
   render(<App />);
-  await screen.findByText("Trace API unavailable");
-  fireEvent.click(screen.getByRole("button", { name: "Refresh traces" }));
+  await screen.findByText("Can’t load saved runs");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh runs" }));
   await screen.findByRole("button", { name: /document_clean/ });
-  expect(screen.queryByText("Trace API unavailable")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: /Failures/ }));
+  expect(screen.queryByText("Can’t load saved runs")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /Problems/ }));
   expect(screen.getByRole("button", { name: /document_classified/ })).toBeDefined();
   expect(screen.getByRole("button", { name: /document_failed/ })).toBeDefined();
   expect(screen.queryByRole("button", { name: /document_clean/ })).toBeNull();
-  fireEvent.change(screen.getByRole("searchbox", { name: "Search traces" }), { target: { value: "  CLASSIFIED  " } });
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search runs" }), { target: { value: "  CLASSIFIED  " } });
   expect(screen.getByRole("button", { name: /document_classified/ })).toBeDefined();
   expect(screen.queryByRole("button", { name: /document_failed/ })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: /Passing/ }));
-  expect(screen.getByText("No traces match this filter.")).toBeDefined();
+  fireEvent.click(screen.getByRole("button", { name: /No failures/ }));
+  expect(screen.getByText("No runs match your search or filters.")).toBeDefined();
 });
 
 it("opens an older trace directly when it is outside the recent list", async () => {
@@ -268,9 +268,9 @@ it("shows a missing linked trace and lets the user return to the recent list", a
   mockApi({ "/traces": () => Response.json([trace("recent")]) });
   render(<App />);
 
-  await screen.findByText("Trace not found.");
+  await screen.findByText("Run not found.");
   expect(screen.getByRole("button", { name: /document_recent/ }).hasAttribute("aria-current")).toBe(false);
-  fireEvent.click(screen.getByRole("button", { name: "Back to traces" }));
+  fireEvent.click(screen.getByRole("button", { name: "Back to runs" }));
   const recent = screen.getByRole("button", { name: /document_recent/ });
   expect(recent.getAttribute("aria-current")).toBe("true");
   expect(window.location.hash).toBe("#/traces");
@@ -301,7 +301,7 @@ it("shows batch errors and navigates to the refreshed trace list after retry", a
   render(<App />);
   const batchButton = screen.getByRole("button", { name: "Run 15 sample documents" });
   fireEvent.click(batchButton);
-  expect((await screen.findByRole("alert")).textContent).toMatch(/Batch failed.*500/);
+  expect(await screen.findByText("Could not check the sample documents. Please try again.")).toBeDefined();
   fireEvent.click(batchButton);
   await screen.findByRole("button", { name: /document_batch_result/ });
   await waitFor(() => expect(window.location.hash).toBe("#/traces"));

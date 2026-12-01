@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { GitBranch, RefreshCw, Search } from "lucide-react";
 import type { Diagnosis, Trace } from "../api/types";
-import { formatMs, isFailedTrace, relativeTime, shortId } from "../lib/trace";
+import { documentLabel, formatMs, isFailedTrace, relativeTime } from "../lib/trace";
 import { TraceDetailView } from "./TraceDetailView";
 import { Empty, StatusPill } from "./ui";
 
@@ -52,7 +52,8 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
       const matchesQuery =
         needle.length === 0 ||
         trace.trace_id.toLowerCase().includes(needle) ||
-        trace.document_id.toLowerCase().includes(needle);
+        trace.document_id.toLowerCase().includes(needle) ||
+        documentLabel(trace.document_id).toLowerCase().includes(needle);
       const failed = isFailedTrace(trace);
       const matchesFilter =
         filter === "all" || (filter === "failure" ? failed : !failed);
@@ -64,19 +65,19 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
     <div className={`explorer${detailOpen ? " is-detail" : ""}`}>
       <div className="explorer__head">
         <div>
-          <h1 className="page-title">Traces</h1>
+          <h1 className="page-title">Runs</h1>
         </div>
         <div className="page-actions">
           {!!selectedTrace?.spans?.length && (
             <button className="btn btn--sm trace-graph-button" onClick={onOpenGraph}>
-              <GitBranch size={14} /> Execution graph
+              <GitBranch size={14} /> How it ran
             </button>
           )}
           <button
             className="icon-btn"
             onClick={onRefreshTrace}
             disabled={isLoading}
-            aria-label="Refresh traces"
+            aria-label="Refresh runs"
           >
             <RefreshCw size={15} className={isLoading ? "spin" : undefined} />
           </button>
@@ -93,17 +94,17 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
                 type="search"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search"
-                aria-label="Search traces"
+                placeholder="Search by document"
+                aria-label="Search runs"
               />
             </div>
 
-            <div className="tabs" role="group" aria-label="Filter traces">
+            <div className="tabs" role="group" aria-label="Filter runs">
               {(
                 [
                   { id: "all", label: "All", count: counts.all },
-                  { id: "failure", label: "Failures", count: counts.failures },
-                  { id: "success", label: "Passing", count: counts.passing },
+                  { id: "failure", label: "Problems", count: counts.failures },
+                  { id: "success", label: "No failures", count: counts.passing },
                 ] as const
               ).map((tab) => (
                 <button
@@ -130,14 +131,14 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
                         onClick={onRunDocument}
                         disabled={runBusy}
                       >
-                        Run document
+                        Check a document
                       </button>
                     ) : null
                   }
                 >
                   {traces.length === 0
-                    ? "No traces yet. Run a document to create one."
-                    : "No traces match this filter."}
+                    ? "Check a document to see it here."
+                    : "No runs match your search or filters."}
                 </Empty>
               </div>
             ) : (
@@ -152,15 +153,14 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
                     aria-current={trace.trace_id === selectedTraceId ? "true" : undefined}
                   >
                     <span className="trace-row__top">
-                      <span className="trace-row__id">{shortId(trace.trace_id)}</span>
+                      <span className="trace-row__doc">{documentLabel(trace.document_id)}</span>
                       <StatusPill tone={failed ? "fail" : degraded ? "warn" : "pass"}>
-                        {failed ? "Failure" : degraded ? "Degraded" : "Passed"}
+                        {failed ? "Problem found" : degraded ? "Needs attention" : "Passed"}
                       </StatusPill>
                     </span>
-                    <span className="trace-row__doc">{trace.document_id}</span>
                     <span className="trace-row__meta">
                       <span className="trace-row__meta-left">
-                        <span>{trace.spans?.length ?? 0} spans</span>
+                        <span>{trace.spans?.length ?? 0} {trace.spans?.length === 1 ? "step" : "steps"}</span>
                         <span>{relativeTime(trace.created_at)}</span>
                       </span>
                       <span>{formatMs(trace.total_latency_ms)}</span>
@@ -184,11 +184,11 @@ export const TraceExplorer: React.FC<TraceExplorerProps> = ({
           ) : (
             <div className="detail">
               {detailOpen ? (
-                <Empty action={<button className="btn btn--sm" onClick={onBack}>Back to traces</button>}>
-                  {isLoading ? "Loading trace…" : detailError ?? "Loading trace…"}
+                <Empty action={<button className="btn btn--sm" onClick={onBack}>Back to runs</button>}>
+                  {isLoading ? "Loading run…" : detailError ?? "Loading run…"}
                 </Empty>
               ) : (
-                <Empty>{isLoading ? "Loading traces…" : "Select a trace to inspect it."}</Empty>
+                <Empty>{isLoading ? "Loading runs…" : "Choose a run to see what happened."}</Empty>
               )}
             </div>
           )}

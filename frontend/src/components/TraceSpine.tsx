@@ -1,11 +1,11 @@
 import React from "react";
 import type { Diagnosis, Trace } from "../api/types";
 import {
-  STEP_LABEL,
   STEP_ORDER,
   findSpan,
   formatMs,
   stepIndex,
+  stepLabel,
 } from "../lib/trace";
 
 interface TraceSpineProps {
@@ -36,7 +36,7 @@ export const TraceSpine: React.FC<TraceSpineProps> = ({
 
   return (
     <div className="spine">
-      <p className="spine__label">Stages</p>
+      <p className="spine__label">Steps</p>
       <div className="spine__steps">
         {steps.map((step, index) => {
           const span = findSpan(trace, step);
@@ -45,18 +45,23 @@ export const TraceSpine: React.FC<TraceSpineProps> = ({
           );
           const checks = score ? Object.entries(score.deterministic_checks) : [];
           const passed = checks.filter(([, ok]) => ok).length;
-          const isFail = step === rootCause || span?.status === "failure";
+          const startedProblem = step === rootCause;
+          const isFail = startedProblem || span?.status === "failure";
           const isTainted = rootIndex >= 0 && index > rootIndex && !isFail;
           const isSelected = selectedStep.toLowerCase() === step;
-          const state = isFail
-            ? "Root cause"
-            : isTainted
-              ? "Affected downstream"
-              : checks.length > 0
-                ? `${passed}/${checks.length} checks`
-                : span
-                  ? "Passed"
-                  : "No data";
+          const state = startedProblem
+            ? "Problem started here"
+            : isFail
+              ? "Could not finish"
+              : isTainted
+                ? "Affected by an earlier problem"
+                : span?.status === "degraded"
+                  ? "Finished with a warning"
+                  : checks.length > 0
+                    ? `${passed} of ${checks.length} checks passed`
+                    : span
+                      ? "Finished"
+                      : "No record";
 
           return (
             <button
@@ -71,7 +76,7 @@ export const TraceSpine: React.FC<TraceSpineProps> = ({
               <span className="spine-step__body">
                 <span className="spine-step__top">
                   <span className="spine-step__name">
-                    {STEP_LABEL[step] ?? step}
+                    {stepLabel(step)}
                   </span>
                   <span className="spine-step__ms">{span ? formatMs(span.latency_ms) : "—"}</span>
                 </span>

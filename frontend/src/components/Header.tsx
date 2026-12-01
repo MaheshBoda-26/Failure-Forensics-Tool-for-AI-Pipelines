@@ -7,8 +7,9 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { clearApiKey, setApiKey } from "../api/client";
+import { clearApiKey, HttpError, setApiKey } from "../api/client";
 import type { DocumentType, PipelineRunRequest, RuntimeStatus } from "../api/types";
+import { documentTypeLabel } from "../lib/presentation";
 import { SpineMark } from "./ui";
 
 export type NavTab = "home" | "explorer" | "dag" | "analytics";
@@ -28,9 +29,9 @@ interface HeaderProps {
 }
 
 const TABS: Array<{ id: NavTab; label: string }> = [
-  { id: "home", label: "Overview" },
-  { id: "explorer", label: "Traces" },
-  { id: "analytics", label: "Analytics" },
+  { id: "home", label: "Home" },
+  { id: "explorer", label: "Runs" },
+  { id: "analytics", label: "Results" },
 ];
 
 const SAMPLE_PRESETS: Array<{
@@ -40,14 +41,14 @@ const SAMPLE_PRESETS: Array<{
   doc_text: string;
 }> = [
   {
-    label: "Invoice 02",
+    label: "Invoice 2",
     doc_id: "invoice_002",
     expected_type: "invoice",
     doc_text:
       "INVOICE #INV-2026-0412\nDate: 2026-10-15\nVendor: Northwind Cloud Systems LLC\nBill To: Apex Manufacturing Corp\n\nLine Items:\n1. Enterprise Pipeline Audit License — $4,200.00\n2. Dedicated Worker Node Support — $800.00\n\nSubtotal: $5,000.00\nTax (8%): $400.00\nTotal Due: $5,400.00\nPayment Terms: Net 30 days.",
   },
   {
-    label: "Invoice 01",
+    label: "Invoice 1",
     doc_id: "invoice_001",
     expected_type: "invoice",
     doc_text:
@@ -68,6 +69,18 @@ const SAMPLE_PRESETS: Array<{
       "Q3 INCIDENT & RELIABILITY REPORT\nDate: 2026-10-20\nPrepared by: Site Reliability Engineering, Helios AI\n\nExecutive Summary & Findings:\nAcross 42,000 production pipeline runs in Q3, mean latency dropped by 18% to 640ms while schema validation catches improved to 99.4%.\n\nMethodology:\nEvery span was evaluated by seven deterministic checks before release.\n\nRecommendations:\n1. Pin cross-family judge models.\n2. Enforce per-tenant token bucket limits.",
   },
 ];
+
+function documentErrorMessage(error: unknown): string {
+  if (error instanceof HttpError) {
+    if (error.status === 401 || error.status === 403) {
+      return "Check your access key and try again.";
+    }
+    if (error.status === 404) return "This check is no longer available. Start it again.";
+    if (error.status === 413) return "This document is too large. Try a shorter one.";
+    if (error.status === 429) return "Too many checks at once. Wait a moment and try again.";
+  }
+  return "We couldn’t check the document. Please try again.";
+}
 
 const ApiKeyForm: React.FC<{
   onSaved: () => Promise<void>;
@@ -96,7 +109,7 @@ const ApiKeyForm: React.FC<{
         void onSaved();
       }}
     >
-      <label htmlFor={inputId}>API key</label>
+      <label htmlFor={inputId}>Access key</label>
       <input
         id={inputId}
         className="input"
@@ -193,11 +206,11 @@ export const Header: React.FC<HeaderProps> = ({
     const cleanedId = (docId.trim() || "custom_doc").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
     const cleanedText = docText.trim();
     if (!cleanedId) {
-      setRunError("Enter a valid document ID (letters, numbers, underscores or hyphens).");
+      setRunError("Enter a document label using letters or numbers.");
       return;
     }
     if (!cleanedText) {
-      setRunError("Document text cannot be empty.");
+      setRunError("Add some text to check.");
       return;
     }
     try {
@@ -208,14 +221,14 @@ export const Header: React.FC<HeaderProps> = ({
       });
       dialog.current?.close();
     } catch (err: unknown) {
-      setRunError((err as Error).message);
+      setRunError(documentErrorMessage(err));
     }
   };
 
   return (
     <>
       <header className="topbar">
-        <button className="brand" onClick={() => onTabChange("home")} aria-label="Failure Forensics, overview">
+        <button className="brand" onClick={() => onTabChange("home")} aria-label="Failure Forensics, home">
           <span className="brand__mark"><SpineMark /></span>
           <span className="brand__name">Failure Forensics</span>
         </button>
@@ -234,7 +247,7 @@ export const Header: React.FC<HeaderProps> = ({
 
         <div className="topbar__right">
           <span className="run-mode" role="status">
-            {!backendOnline ? "Trace API unavailable" : runtime ? runtime.dry_run ? "Offline sample mode" : "Live NIM" : null}
+            {!backendOnline ? "Can’t load saved runs" : runtime ? runtime.dry_run ? "Using saved examples" : "Live AI" : null}
           </span>
           <button
             className="btn btn--primary btn--sm"
@@ -242,21 +255,21 @@ export const Header: React.FC<HeaderProps> = ({
             disabled={runBusy}
           >
             <FilePlus2 size={14} />
-            {isRunningDocument ? "Running…" : "Run document"}
+            {isRunningDocument ? "Checking…" : "Check a document"}
           </button>
           <button
             className="icon-btn"
             onClick={() => setKeyOpen((open) => !open)}
             aria-expanded={keyOpen}
-            aria-label="API key"
-            title="API key"
+            aria-label="Access key"
+            title="Access key"
           >
             <KeyRound size={16} />
           </button>
           {keyOpen && (
             <>
               <div className="popover-backdrop" onClick={() => setKeyOpen(false)} aria-hidden="true" />
-              <div className="popover" role="dialog" aria-label="API key">
+              <div className="popover" role="dialog" aria-label="Access key">
                 <ApiKeyForm onSaved={onApiKeyChange} autoFocus />
               </div>
             </>
@@ -273,14 +286,15 @@ export const Header: React.FC<HeaderProps> = ({
         <div className="panel__head">
           <div>
             <h2 className="panel__title" id="run-doc-title">
-              Run document
+              Check a document
             </h2>
+            <p className="page-sub">{runtime?.dry_run ? "Choose a sample. This demo uses saved AI replies." : "Choose a sample, paste text, or upload a text file."}</p>
           </div>
           <button
             className="icon-btn"
             onClick={() => dialog.current?.close()}
             disabled={isRunningDocument}
-            aria-label="Close document runner"
+            aria-label="Close document form"
           >
             <X size={16} />
           </button>
@@ -314,7 +328,7 @@ export const Header: React.FC<HeaderProps> = ({
                 type="button"
                 onClick={() => document.getElementById(fileInputId)?.click()}
               >
-                <Upload size={14} /> Upload .txt
+                <Upload size={14} /> Upload text file
               </button>
               <input
                 id={fileInputId}
@@ -349,10 +363,10 @@ export const Header: React.FC<HeaderProps> = ({
             )}
 
             <details>
-              <summary>Settings</summary>
+              <summary>Optional settings</summary>
               <div className="payload__grid">
                 <div className="key-form">
-                  <label htmlFor={docIdInputId}>Document ID</label>
+                  <label htmlFor={docIdInputId}>Document label</label>
                   <input
                     id={docIdInputId}
                     className="input mono"
@@ -364,7 +378,7 @@ export const Header: React.FC<HeaderProps> = ({
                 </div>
 
                 <div className="key-form">
-                  <label htmlFor={expectedTypeInputId}>Expected type (optional)</label>
+                  <label htmlFor={expectedTypeInputId}>What kind of document is it?</label>
                   <select
                     id={expectedTypeInputId}
                     className="input"
@@ -373,12 +387,10 @@ export const Header: React.FC<HeaderProps> = ({
                       setExpectedType(event.target.value as DocumentType | "")
                     }
                   >
-                    <option value="">None (unlabelled)</option>
-                    <option value="contract">contract</option>
-                    <option value="invoice">invoice</option>
-                    <option value="report">report</option>
-                    <option value="correspondence">correspondence</option>
-                    <option value="mixed">mixed</option>
+                    <option value="">Not sure</option>
+                    {(["contract", "invoice", "report", "correspondence", "mixed"] as const).map((type) => (
+                      <option key={type} value={type}>{documentTypeLabel(type)}</option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -402,7 +414,7 @@ export const Header: React.FC<HeaderProps> = ({
               ) : (
                 <Play size={13} fill="currentColor" />
               )}
-              <span>{isRunningDocument ? "Running pipeline" : "Run & diagnose"}</span>
+              <span>{isRunningDocument ? "Checking document…" : "Check this document"}</span>
             </button>
             <button
               type="button"

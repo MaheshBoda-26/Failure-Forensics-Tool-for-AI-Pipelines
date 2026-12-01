@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { ChevronRight, Maximize2, ZoomIn, ZoomOut } from "lucide-react";
 import type { Diagnosis, StepScore, Trace } from "../api/types";
-import { STEP_BLURB, STEP_LABEL, STEP_ORDER, formatMs, stepIndex } from "../lib/trace";
+import { STEP_BLURB, formatMs, stepIndex, stepLabel } from "../lib/trace";
 import { Empty, StatusPill } from "./ui";
 
 interface DAGGraphViewProps {
@@ -13,7 +13,9 @@ export const DAGGraphView: React.FC<DAGGraphViewProps> = ({ trace, diagnosis }) 
   const [selectedNode, setSelectedNode] = useState<string>("intake");
   const [zoom, setZoom] = useState(1);
 
-  const effectiveRootStep = diagnosis?.override_step || diagnosis?.root_cause_step;
+  const effectiveRootStep = (
+    diagnosis?.override_step || diagnosis?.root_cause_step || trace.root_cause_step
+  )?.toLowerCase();
 
   const nodes = useMemo(() => {
     if (!trace.spans || trace.spans.length === 0) return [];
@@ -22,17 +24,14 @@ export const DAGGraphView: React.FC<DAGGraphViewProps> = ({ trace, diagnosis }) 
     diagnosis?.step_scores?.forEach((score) => scores.set(score.step_name.toLowerCase(), score));
 
     return [...trace.spans]
-      .sort(
-        (a, b) =>
-          STEP_ORDER.indexOf(a.step_name.toLowerCase() as (typeof STEP_ORDER)[number]) -
-          STEP_ORDER.indexOf(b.step_name.toLowerCase() as (typeof STEP_ORDER)[number]),
-      )
+      .sort((a, b) => stepIndex(a.step_name) - stepIndex(b.step_name))
       .map((span, index) => {
-        const score = scores.get(span.step_name.toLowerCase());
+        const stepId = span.step_name.toLowerCase();
+        const score = scores.get(stepId);
         const spanFailed = span.status === "failure";
         const isFailed = spanFailed || (score ? !score.local_pass : false);
-        const isTainted =
-          !isFailed && !!score && score.local_pass && !score.global_pass;
+        const isAffected = !isFailed && !!score && score.local_pass && !score.global_pass;
+        const isRoot = effectiveRootStep === stepId;
         const totalChecks = score ? Object.keys(score.deterministic_checks).length : 0;
         const passedChecks = score
           ? Object.values(score.deterministic_checks).filter(Boolean).length
@@ -40,50 +39,44 @@ export const DAGGraphView: React.FC<DAGGraphViewProps> = ({ trace, diagnosis }) 
         const failedChecks = totalChecks - passedChecks;
 
         return {
-          id: span.step_name.toLowerCase(),
-          stage: `Stage ${index + 1}`,
-          name: STEP_LABEL[span.step_name.toLowerCase()] ?? span.step_name,
-          desc: STEP_BLURB[span.step_name.toLowerCase()] ?? "Pipeline stage",
-          tokens: `${(
-            span.prompt_tokens +
-            span.completion_tokens +
-            span.reasoning_tokens
-          ).toLocaleString()} tok`,
+          id: stepId,
+          step: `Step ${index + 1}`,
+          name: stepLabel(stepId),
+          desc: STEP_BLURB[stepId],
           duration: formatMs(span.latency_ms),
-          status: isFailed ? "Failed" : isTainted ? "Tainted" : "Passed",
-          tone: isFailed ? ("fail" as const) : isTainted ? ("warn" as const) : ("pass" as const),
+          status: isFailed || isRoot ? "Failed" : isAffected ? "Affected" : "Finished",
+          tone: isFailed || isRoot ? ("fail" as const) : isAffected ? ("warn" as const) : ("pass" as const),
           checks:
             totalChecks > 0
               ? isFailed
                 ? `${failedChecks}/${totalChecks} checks failed`
                 : `${passedChecks}/${totalChecks} checks passed`
               : spanFailed
-                ? "Step raised an exception"
-                : "No checks",
-          isRoot: effectiveRootStep === span.step_name,
+                ? "Stopped with an error"
+                : "No checks recorded",
+          note:
+            isRoot
+              ? "The problem started at this step."
+              : isAffected
+                ? "An earlier problem may have affected this step."
+                : null,
         };
       });
   }, [trace, diagnosis, effectiveRootStep]);
 
   useEffect(() => {
-    const preferred =
-      effectiveRootStep && effectiveRootStep !== "none"
-        ? effectiveRootStep.toLowerCase()
-        : nodes[0]?.id;
+    const preferred = nodes.find((node) => node.id === effectiveRootStep)?.id ?? nodes[0]?.id;
     if (preferred) setSelectedNode(preferred);
   }, [trace.trace_id, effectiveRootStep, nodes]);
 
   const selected = nodes.find((node) => node.id === selectedNode);
-  const failingIndex = effectiveRootStep
-    ? stepIndex(effectiveRootStep)
-    : -1;
+  const failingIndex = nodes.findIndex((node) => node.id === effectiveRootStep);
 
   return (
     <section className="panel">
       <div className="panel__head">
         <div>
-          <h2 className="panel__title">Stage graph</h2>
-          <p className="panel__hint">Stage order and the first break</p>
+          <h2 className="panel__title">Steps in order</h2>
         </div>
         <div className="page-actions">
           <button
@@ -104,19 +97,19 @@ export const DAGGraphView: React.FC<DAGGraphViewProps> = ({ trace, diagnosis }) 
             <ZoomIn size={14} />
           </button>
           <button className="btn btn--sm" onClick={() => setZoom(1)}>
-            <Maximize2 size={12} /> Fit
+            <Maximize2 size={12} /> Reset size
           </button>
         </div>
       </div>
 
       <div className="dag-canvas">
         {nodes.length === 0 ? (
-          <Empty>No spans recorded for this trace.</Empty>
+          <Empty>No steps were recorded for this run.</Empty>
         ) : (
           <div className="dag-nodes" style={{ transform: `scale(${zoom})` }}>
             {nodes.map((node, index) => {
               const isFailed = node.status === "Failed";
-              const isTainted = node.status === "Tainted";
+              const isAffected = node.status === "Affected";
               const isSelected = selectedNode === node.id;
               const linkFails = failingIndex !== -1 && index === failingIndex - 1;
               const linkDownstream = failingIndex !== -1 && index >= failingIndex;
@@ -126,20 +119,17 @@ export const DAGGraphView: React.FC<DAGGraphViewProps> = ({ trace, diagnosis }) 
                   <button
                     className={`dag-node${isSelected ? " is-selected" : ""}${
                       isFailed ? " is-fail" : ""
-                    }${isTainted ? " is-tainted" : ""}`}
+                    }${isAffected ? " is-tainted" : ""}`}
                     onClick={() => setSelectedNode(node.id)}
                     aria-pressed={isSelected}
                   >
                     <span className="dag-node__head">
-                      <span className="dag-node__stage">{node.stage}</span>
+                      <span className="dag-node__stage">{node.step}</span>
                       <StatusPill tone={node.tone}>{node.status}</StatusPill>
                     </span>
                     <span className="dag-node__name">{node.name}</span>
-                    <span className="dag-node__desc">{node.desc}</span>
-                    <span className="dag-node__meta">
-                      <span>{node.duration}</span>
-                      <span>{node.tokens}</span>
-                    </span>
+                    {node.desc ? <span className="dag-node__desc">{node.desc}</span> : null}
+                    <span className="dag-node__meta">{node.duration}</span>
                   </button>
 
                   {index < nodes.length - 1 ? (
@@ -160,21 +150,13 @@ export const DAGGraphView: React.FC<DAGGraphViewProps> = ({ trace, diagnosis }) 
         )}
       </div>
 
-      <div className="dag-inspect">
-        <span className="dag-inspect__name">{selected?.name ?? "No stage"}</span>
-        <span className="dag-inspect__facts">
-          {selected ? `${selected.duration}, ${selected.tokens}, ${selected.checks}` : "—"}
-        </span>
-        <span className="dag-inspect__note">
-          {selected
-            ? selected.isRoot
-              ? "Identified as the root cause by the backward trace."
-              : selected.status === "Tainted"
-                ? "Downstream of the failing stage. Output may be corrupted."
-                : "All local checks passed."
-            : "Select a stage to inspect it."}
-        </span>
-      </div>
+      {selected ? (
+        <div className="dag-inspect">
+          <span className="dag-inspect__name">{selected.name}</span>
+          <span className="dag-inspect__facts">{selected.checks}</span>
+          {selected.note ? <span className="dag-inspect__note">{selected.note}</span> : null}
+        </div>
+      ) : null}
     </section>
   );
 };

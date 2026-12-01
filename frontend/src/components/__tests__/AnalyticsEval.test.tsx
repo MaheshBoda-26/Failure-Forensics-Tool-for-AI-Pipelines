@@ -35,7 +35,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("shows a partial run and lists only scored regressions", async () => {
+it("shows unfinished checks separately from checks that still fail", async () => {
   vi.spyOn(api, "getFaultBenchmark").mockRejectedValue(new Error("No benchmark"));
   vi.spyOn(api, "getEvalResults").mockResolvedValue([
     result(run.run_id, "case-regression"),
@@ -47,21 +47,22 @@ it("shows a partial run and lists only scored regressions", async () => {
   const refresh = vi.fn().mockResolvedValue(undefined);
   render(<AnalyticsView analytics={null} evalRuns={[run]} onRefreshAnalytics={refresh} />);
 
-  const regressions = screen.getByText("Open regressions").parentElement!;
+  expect(screen.getByRole("heading", { name: "Results" })).toBeDefined();
+  const regressions = screen.getByText("Checks still failing").parentElement!;
   expect(within(regressions).getByText("1")).toBeDefined();
-  expect(screen.getByText("1 case could not be evaluated.")).toBeDefined();
-  await screen.findByText("Regression", { exact: true });
-  fireEvent.click(screen.getByRole("button", { name: "Run eval suite" }));
-  expect(await screen.findByText("Eval run completed with errors: 1/3 cases passed. 1 case could not be evaluated.")).toBeDefined();
-  expect(screen.getAllByText("Regression")).toHaveLength(1);
+  expect(screen.getByText("1 check could not finish.")).toBeDefined();
+  await screen.findByText("Still failing", { exact: true });
+  fireEvent.click(screen.getByRole("button", { name: "Run follow-up checks" }));
+  expect(await screen.findByText("1 of 3 checks passed. 1 check could not finish.")).toBeDefined();
+  expect(screen.getAllByText("Still failing")).toHaveLength(1);
   const errorRow = screen.getByRole("row", { name: /case-error/ });
-  expect(within(errorRow).getByText("Evaluation error")).toBeDefined();
+  expect(within(errorRow).getByText("Could not finish")).toBeDefined();
   expect(within(errorRow).queryByText("0%")).toBeNull();
   expect(start).toHaveBeenCalledOnce();
   expect(refresh).toHaveBeenCalledOnce();
 });
 
-it("shows a failed submission and distinguishes an interrupted run from zero regressions", async () => {
+it("shows a failed submission and distinguishes an interrupted run from zero failing checks", async () => {
   vi.spyOn(api, "getFaultBenchmark").mockRejectedValue(new Error("No benchmark"));
   vi.spyOn(api, "getEvalResults").mockResolvedValue([]);
   vi.spyOn(api, "triggerEvalRun").mockResolvedValue({
@@ -70,11 +71,11 @@ it("shows a failed submission and distinguishes an interrupted run from zero reg
   const interrupted: EvalRun = { ...run, status: "interrupted", passed_count: 0, failed_count: 0 };
   render(<AnalyticsView analytics={null} evalRuns={[interrupted]} onRefreshAnalytics={vi.fn()} />);
 
-  const regressions = screen.getByText("Open regressions").parentElement!;
+  const regressions = screen.getByText("Checks still failing").parentElement!;
   expect(within(regressions).getByText("—")).toBeDefined();
-  expect(screen.getByText("The latest eval run was interrupted.")).toBeDefined();
-  fireEvent.click(screen.getAllByRole("button", { name: "Run eval suite" })[0]);
-  expect(await screen.findByText("The eval run failed. 3 cases could not be evaluated.")).toBeDefined();
+  expect(screen.getByText("The last round of follow-up checks was interrupted.")).toBeDefined();
+  fireEvent.click(screen.getAllByRole("button", { name: "Run follow-up checks" })[0]);
+  expect(await screen.findByText("Follow-up checks failed to run. 3 checks could not finish.")).toBeDefined();
 });
 
 it("keeps the current run's rows when an older results request finishes late", async () => {
@@ -92,4 +93,35 @@ it("keeps the current run's rows when an older results request finishes late", a
   await act(async () => resolveOlder([result(run.run_id, "old-result")]));
   expect(screen.getByText("new-result")).toBeDefined();
   expect(screen.queryByText("old-result")).toBeNull();
+});
+
+it("names deliberate problems in plain language when checking known problems", async () => {
+  vi.spyOn(api, "getFaultBenchmark").mockRejectedValue(new Error("No benchmark"));
+  const check = vi.spyOn(api, "runFaultBenchmark").mockResolvedValue({
+    baselines_scored: 1,
+    baselines_skipped: 0,
+    total_traces_checked: 1,
+    baseline_traces: ["example-run"],
+    total: 1,
+    unscoreable: 0,
+    step_accuracy: 1,
+    category_accuracy: 1,
+    results: [{
+      fault: "hallucinated_entity",
+      expected_step: "extraction",
+      expected_category: "extraction_hallucination",
+      traces: 1,
+      unscoreable: 0,
+      step_correct: 1,
+      category_correct: 1,
+    }],
+  });
+  await act(async () => {
+    render(<AnalyticsView analytics={null} evalRuns={[]} onRefreshAnalytics={vi.fn()} />);
+  });
+
+  fireEvent.click(screen.getAllByRole("button", { name: "Check known problems" })[0]);
+  expect(await screen.findByText("Detail added that wasn't in the document")).toBeDefined();
+  expect(screen.queryByText("hallucinated_entity")).toBeNull();
+  expect(check).toHaveBeenCalledOnce();
 });

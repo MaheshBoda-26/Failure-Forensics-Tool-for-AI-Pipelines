@@ -165,8 +165,8 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
           id: requestedTraceId,
           trace: null,
           error: error instanceof HttpError && error.status === 404
-            ? "Trace not found."
-            : "Could not load this trace. Refresh to try again.",
+            ? "Run not found."
+            : "Could not open this run. Refresh to try again.",
         });
       });
     return () => controller.abort();
@@ -227,8 +227,8 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
       await api.runDemoPipeline();
       await loadData();
       setActiveTab("explorer");
-    } catch (err: unknown) {
-      setRunNotice({ message: `Batch failed. ${(err as Error).message}`, error: true });
+    } catch {
+      setRunNotice({ message: "Could not check the sample documents. Please try again.", error: true });
     } finally {
       setIsRunningDemo(false);
     }
@@ -249,7 +249,7 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
           });
           if (!job) continue;
           if (job.status === "failed" || job.status === "dead") {
-            throw new Error(job.error || `Job ${res.job_id} ${job.status}.`);
+            throw new Error("Document check failed");
           }
           if (job.status === "completed") {
             resolvedTraceId = job.result?.trace_id ?? null;
@@ -257,7 +257,7 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
           }
         }
         if (!resolvedTraceId) {
-          setRunNotice({ message: "Document queued. Refresh Traces to check for the result." });
+          setRunNotice({ message: "Your document is still being checked. Refresh Runs to see the result." });
         }
       }
       await loadData();

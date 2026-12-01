@@ -7,13 +7,13 @@ import type {
   EvalRun,
   FaultBenchmarkSummary,
 } from "../api/types";
+import { issueLabel } from "../lib/presentation";
 import {
   STEP_LABEL,
   STEP_ORDER,
   formatCost,
   formatMs,
   formatPct,
-  humanize,
   shortId,
   stepLabel,
 } from "../lib/trace";
@@ -30,20 +30,26 @@ interface AnalyticsViewProps {
 }
 
 const CATEGORIES = [
-  { id: "extraction_hallucination", label: "Hallucination" },
-  { id: "misclassification", label: "Misclass." },
-  { id: "prompt_failure", label: "Prompt" },
-  { id: "propagation_error", label: "Propagation" },
-  { id: "context_loss", label: "Context" },
-  { id: "unknown", label: "Unknown" },
+  "extraction_hallucination",
+  "misclassification",
+  "prompt_failure",
+  "propagation_error",
+  "context_loss",
+  "unknown",
 ];
 
-function titleCase(value: string): string {
-  return value.replace(/\b\w/g, (letter) => letter.toUpperCase());
-}
+const KNOWN_PROBLEMS: Record<string, string> = {
+  hallucinated_entity: "Detail added that wasn't in the document",
+  malformed_date: "Date written in the wrong format",
+  invalid_label: "Unsupported document type",
+  wrong_label: "Wrong document type",
+  schema_violation: "Answer in the wrong format",
+  context_loss: "Important details left out",
+  propagation_error: "Earlier mistake carried into the summary",
+};
 
-function unevaluatedCases(count: number): string {
-  return count === 1 ? "1 case could not be evaluated." : `${count} cases could not be evaluated.`;
+function unfinishedChecks(count: number): string {
+  return count === 1 ? "1 check could not finish." : `${count} checks could not finish.`;
 }
 
 export function serializeAnalyticsCsv(analytics: AnalyticsSnapshot): string {
@@ -110,19 +116,19 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       setEvalNotice(null);
       const result = await api.triggerEvalRun();
       const errors = result.errored_count ?? 0;
-      const count = `${result.passed_count}/${result.total_cases} cases passed.`;
+      const count = `${result.passed_count} of ${result.total_cases} checks passed.`;
       if (result.status === "failed") {
-        setEvalNotice(errors > 0 ? `The eval run failed. ${unevaluatedCases(errors)}` : "The eval run failed.");
+        setEvalNotice(errors > 0 ? `Follow-up checks failed to run. ${unfinishedChecks(errors)}` : "Follow-up checks failed to run.");
       } else if (!result.run_id) {
-        setEvalNotice("No eval cases yet. Confirm a diagnosis to create one.");
+        setEvalNotice("Confirm a finding on a run with a problem to save your first follow-up check.");
       } else if (result.status === "partial") {
-        setEvalNotice(`Eval run completed with errors: ${count} ${unevaluatedCases(errors)}`);
+        setEvalNotice(`${count} ${unfinishedChecks(errors)}`);
       } else {
-        setEvalNotice(`Eval run completed: ${count}`);
+        setEvalNotice(count);
       }
       await onRefreshAnalytics();
-    } catch (err: unknown) {
-      setEvalNotice(`Could not run eval: ${(err as Error).message}`);
+    } catch {
+      setEvalNotice("Could not run follow-up checks. Try again.");
     } finally {
       setIsRunningEval(false);
     }
@@ -133,8 +139,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       setIsRunningBenchmark(true);
       const summary = await api.runFaultBenchmark();
       setBenchmark(summary);
-    } catch (err: unknown) {
-      setEvalNotice(`Could not run fault benchmark: ${(err as Error).message}`);
+    } catch {
+      setEvalNotice("Could not check known problems. Try again.");
     } finally {
       setIsRunningBenchmark(false);
     }
@@ -191,7 +197,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   }, [analytics?.total_traces]);
 
   const totalTraces = analytics?.total_traces ?? 0;
-  const passRate = analytics ? 1 - analytics.failure_rate : null;
+  const passRate = analytics && totalTraces > 0 ? 1 - analytics.failure_rate : null;
 
   const categoryCounts = analytics?.failures_by_category ?? {};
   const totalCategoryFailures = Object.values(categoryCounts).reduce((sum, n) => sum + n, 0);
@@ -234,10 +240,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   );
   const regressions = scoredRun ? latestRun.failed_count : "—";
   const evalRunStatusMessage = {
-    running: "The latest eval run is in progress.",
-    failed: "The latest eval run failed.",
-    interrupted: "The latest eval run was interrupted.",
-    completed_with_errors: unevaluatedCases(latestRun?.errored_count ?? 0),
+    running: "Follow-up checks are running.",
+    failed: "The last round of follow-up checks failed to run.",
+    interrupted: "The last round of follow-up checks was interrupted.",
+    completed_with_errors: unfinishedChecks(latestRun?.errored_count ?? 0),
     completed: undefined,
   }[evalRunStatus ?? "completed"];
 
@@ -266,13 +272,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     <div className="page">
       <div className="page-head">
         <div>
-          <h1 className="page-title">Analytics</h1>
-          {pricesConfigured === false && <p className="page-sub">Model prices missing.</p>}
+          <h1 className="page-title">Results</h1>
+          {pricesConfigured === false && <p className="page-sub">Some cost estimates may be unavailable.</p>}
         </div>
         <div className="page-actions">
           {onRunBatch && (
             <button className="btn" onClick={onRunBatch} disabled={runBusy}>
-              {isRunningBatch ? "Running batch…" : "Run 15 sample documents"}
+              {isRunningBatch ? "Running sample documents…" : "Run 15 sample documents"}
             </button>
           )}
           {evalNotice ? (
@@ -286,7 +292,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             disabled={isRunningBenchmark}
           >
             <Play size={13} fill="currentColor" />
-            {isRunningBenchmark ? "Scoring faults" : "Score fault injector"}
+            {isRunningBenchmark ? "Checking known problems…" : "Check known problems"}
           </button>
           <button
             className="btn btn--primary"
@@ -294,7 +300,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             disabled={isRunningEval}
           >
             <Play size={13} fill="currentColor" />
-            {isRunningEval ? "Running eval" : "Run eval suite"}
+            {isRunningEval ? "Running follow-up checks…" : "Run follow-up checks"}
           </button>
           <button
             className="btn"
@@ -302,52 +308,51 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             disabled={!analytics}
           >
             <Download size={13} fill="currentColor" />
-            Export CSV
+            Download results
           </button>
         </div>
       </div>
 
       <div className="metrics">
         <Metric
-          label="Pass rate"
+          label="Runs with no problem found"
           value={passRate == null ? "—" : formatPct(passRate)}
-          hint={`${totalTraces} traces`}
+          hint={`${totalTraces} ${totalTraces === 1 ? "run" : "runs"} in total`}
         />
         <Metric
-          label="Top root cause"
-          value={topCategory ? titleCase(humanize(topCategory)) : "—"}
+          label="Most common problem"
+          value={topCategory ? issueLabel(topCategory) : "—"}
           hint={
             topCategoryShare == null
-              ? "No classified failures"
-              : `${formatPct(topCategoryShare)} of classified failures`
+              ? "No identified problems"
+              : `${formatPct(topCategoryShare)} of identified problems`
           }
           negative={!!topCategory}
         />
         <Metric
-          label="Mean time to root cause"
+          label="Average time to the problem step"
           value={
             analytics?.avg_time_to_root_cause_seconds != null
               ? formatMs(analytics.avg_time_to_root_cause_seconds * 1000)
               : "—"
           }
-          hint="deterministic analyzer"
         />
         <Metric
-          label="Open regressions"
+          label="Checks still failing"
           value={regressions}
-          hint={latestRun ? `run ${shortId(latestRun.run_id)}` : "no eval run yet"}
+          hint={latestRun ? "From the latest follow-up checks" : "No follow-up checks run yet"}
           negative={typeof regressions === "number" && regressions > 0}
         />
       </div>
 
       <section className="section">
         <SectionHead
-          title="Where failures start"
+          title="Where problems start"
         />
         <div className="panel">
           <div className="panel__body">
             {totalStageFailures === 0 ? (
-              <Empty>No classified failures yet.</Empty>
+              <Empty>No problems have been linked to a step yet.</Empty>
             ) : (
               <div className="bars">
                 {stageRows.map((row) => (
@@ -376,18 +381,18 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
       <section className="section">
         <SectionHead
-          title="Failure correlation"
+          title="Problems by step and type"
         />
         <div className="panel">
           <div className="panel__body matrix-wrap">
             <table className="matrix">
-              <caption className="sr-only">Failure correlation by stage and category</caption>
+              <caption className="sr-only">Number of problems by step and type</caption>
               <thead>
                 <tr>
-                  <th scope="col">Stage</th>
+                  <th scope="col">Step</th>
                   {CATEGORIES.map((category) => (
-                    <th scope="col" key={category.id}>
-                      {category.label}
+                    <th scope="col" key={category}>
+                      {issueLabel(category)}
                     </th>
                   ))}
                 </tr>
@@ -398,13 +403,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     <td>{STEP_LABEL[step]}</td>
                     {CATEGORIES.map((category) => {
                       const entry = failureCorrelation.find(
-                        (item) => item.step === step && item.category === category.id,
+                        (item) => item.step === step && item.category === category,
                       );
                       const count = entry?.count ?? 0;
                       const intensity = maxCorrelation > 0 ? count / maxCorrelation : 0;
                       return (
                         <td
-                          key={category.id}
+                          key={category}
                           className={count > 0 ? "is-hot" : undefined}
                           style={
                             count > 0
@@ -430,11 +435,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
       <section className="section">
         <SectionHead
-          title="Fault injection scorecard"
+          title="Known-problem checks"
           hint={
             benchmark && benchmark.total > 0
-              ? `Step localization ${formatPct(benchmark.step_accuracy, 1)}, category accuracy ${formatPct(benchmark.category_accuracy, 1)} across ${benchmark.total} injected faults (${benchmark.baselines_scored} clean baselines).`
-              : "Synthetic corruptions injected into clean traces to verify analyzer localization."
+              ? `Found the right step ${formatPct(benchmark.step_accuracy, 1)} of the time and named the right problem ${formatPct(benchmark.category_accuracy, 1)} of the time across ${benchmark.total} examples.`
+              : "Try deliberate mistakes on successful runs to see which problems the tool can find."
           }
         />
         <div className="panel">
@@ -447,11 +452,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     onClick={handleRunBenchmark}
                     disabled={isRunningBenchmark}
                   >
-                    {isRunningBenchmark ? "Scoring" : "Score fault injector"}
+                    {isRunningBenchmark ? "Checking known problems…" : "Check known problems"}
                   </button>
                 }
               >
-                No eligible clean baseline traces yet. Run the demo first.
+                Run the sample documents to add examples for these checks.
               </Empty>
             </div>
           ) : (
@@ -459,17 +464,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <table className="table">
                 <thead>
                   <tr>
-                    <th scope="col">Injected fault</th>
-                    <th scope="col">Target stage</th>
-                    <th scope="col">Expected category</th>
+                    <th scope="col">Example problem</th>
+                    <th scope="col">Expected step</th>
+                    <th scope="col">Expected problem type</th>
                     <th scope="col" className="num">
-                      Baselines
+                      Examples checked
                     </th>
                     <th scope="col" className="num">
-                      Step localization
+                      Right step found
                     </th>
                     <th scope="col" className="num">
-                      Category match
+                      Right problem identified
                     </th>
                     <th scope="col">Status</th>
                   </tr>
@@ -482,21 +487,21 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     const perfect = stepRate === 1 && catRate === 1;
                     return (
                       <tr key={row.fault}>
-                        <td className="mono">{row.fault}</td>
+                        <td>{KNOWN_PROBLEMS[row.fault] ?? "Other problem"}</td>
                         <td>{stepLabel(row.expected_step)}</td>
-                        <td>{humanize(row.expected_category)}</td>
+                        <td>{issueLabel(row.expected_category)}</td>
                         <td className="num">{row.traces}</td>
                         <td className="num">
-                          {stepRate == null ? "n/a" : formatPct(stepRate, 0)}
+                          {stepRate == null ? "—" : formatPct(stepRate, 0)}
                         </td>
                         <td className="num">
-                          {catRate == null ? "n/a" : formatPct(catRate, 0)}
+                          {catRate == null ? "—" : formatPct(catRate, 0)}
                         </td>
                         <td>
                           <StatusPill
                             tone={!scoreable ? "neutral" : perfect ? "pass" : "fail"}
                           >
-                            {!scoreable ? "Skipped" : perfect ? "Verified" : "Miss"}
+                            {!scoreable ? "Skipped" : perfect ? "Passed" : "Needs review"}
                           </StatusPill>
                         </td>
                       </tr>
@@ -511,7 +516,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
       <section className="section">
         <SectionHead
-          title="Eval regressions"
+          title="Follow-up check results"
           hint={evalRunStatusMessage}
         />
         <div className="panel">
@@ -524,11 +529,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     onClick={handleRunEval}
                     disabled={isRunningEval}
                   >
-                    {isRunningEval ? "Running eval" : "Run eval suite"}
+                    {isRunningEval ? "Running follow-up checks…" : "Run follow-up checks"}
                   </button>
                 }
               >
-                {latestRun ? "No scored results for this run." : "No eval results yet. Confirm a diagnosis to create a case."}
+                {latestRun ? "No results for the latest checks." : "Confirm a finding on a run with a problem to save your first follow-up check."}
               </Empty>
             </div>
           ) : (
@@ -536,9 +541,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <table className="table">
                 <thead>
                   <tr>
-                    <th scope="col">Suite</th>
-                    <th scope="col">Failure mode</th>
-                    <th scope="col">Stage</th>
+                    <th scope="col">Saved check</th>
+                    <th scope="col">Problem type</th>
+                    <th scope="col">Step</th>
                     <th scope="col" className="num">
                       Score
                     </th>
@@ -551,12 +556,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     return (
                       <tr key={result.result_id}>
                         <td className="mono">{shortId(result.case_id, 14)}</td>
-                        <td>{errored ? "—" : humanize(String(result.details?.category ?? "unknown"))}</td>
+                        <td>{errored ? "—" : issueLabel(String(result.details?.category ?? "unknown"))}</td>
                         <td>{stepLabel(result.step_name)}</td>
                         <td className="num">{errored ? "—" : formatPct(result.score)}</td>
                         <td>
                           <StatusPill tone={errored ? "warn" : result.fixed ? "pass" : "fail"}>
-                            {errored ? "Evaluation error" : result.fixed ? "Fixed" : "Regression"}
+                            {errored ? "Could not finish" : result.fixed ? "Fixed" : "Still failing"}
                           </StatusPill>
                         </td>
                       </tr>
@@ -571,34 +576,34 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
       <section className="section">
         <SectionHead
-          title="Models"
-          hint={`Share of spans not blamed, average latency ${formatMs(avgLatencyMs)}.`}
+          title="AI tools used"
+          hint={analytics && totalTraces > 0 ? `Average time per step: ${formatMs(avgLatencyMs)}.` : undefined}
         />
         <div className="panel">
           {Object.keys(modelPerformance).length === 0 ? (
             <div className="panel__body">
-              <Empty>No model performance data yet.</Empty>
+              <Empty>No AI activity recorded yet.</Empty>
             </div>
           ) : (
             <div className="table-wrap">
               <table className="table">
                 <thead>
                   <tr>
-                    <th scope="col">Model</th>
+                    <th scope="col">AI tool</th>
                     <th scope="col" className="num">
-                      Span pass rate
+                      Steps without a linked problem
                     </th>
                     <th scope="col" className="num">
-                      Avg latency
+                      Average time per step
                     </th>
                     <th scope="col" className="num">
-                      Avg cost
+                      Average cost per step
                     </th>
                     <th scope="col" className="num">
                       Total cost
                     </th>
-                    <th scope="col" className="num">
-                      Tokens
+                    <th scope="col" className="num" title="Measured in tokens, small pieces of text the AI reads or writes">
+                      Text processed
                     </th>
                   </tr>
                 </thead>
@@ -626,16 +631,16 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
       <section className="section">
         <SectionHead
-          title="Spend and latency"
-          hint={`Total spend ${formatCost(totalCost)} across every recorded run.`}
+          title="Cost and timing"
+          hint={`Estimated total cost: ${formatCost(totalCost)} across all recorded runs.`}
         />
         <div className="panel">
           <div className="panel__body">
             <div className="analytics-grid">
               <div>
-                <p className="scores__label">Spend by model</p>
+                <p className="scores__label">Cost by AI tool</p>
                 {Object.keys(costByModel).length === 0 ? (
-                  <Empty>No spend recorded yet.</Empty>
+                  <Empty>No costs recorded yet.</Empty>
                 ) : (
                   <div className="bars">
                     {Object.entries(costByModel)
@@ -660,9 +665,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </div>
 
               <div>
-                <p className="scores__label">Latency by stage</p>
+                <p className="scores__label">Time by step</p>
                 {Object.keys(latencyByStep).length === 0 ? (
-                  <Empty>No latency recorded yet.</Empty>
+                  <Empty>No step timings recorded yet.</Empty>
                 ) : (
                   <div className="bars">
                     {STEP_ORDER.filter((step) => latencyByStep[step] != null).map((step) => {
@@ -688,7 +693,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
             {costTrend.length > 0 ? (
               <div style={{ marginTop: 20 }}>
-                <p className="scores__label">Daily spend</p>
+                <p className="scores__label">Daily cost</p>
                 <div className="spark-wrap">
                   <div className="spark-scale">
                     <span>{formatCost(trendMax)}</span>
@@ -699,7 +704,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     viewBox={`0 0 ${trendWidth} ${trendHeight}`}
                     preserveAspectRatio="none"
                     role="img"
-                    aria-label="Daily spend trend"
+                    aria-label="Costs over time"
                   >
                     {[0.25, 0.5, 0.75].map((fraction) => (
                       <line

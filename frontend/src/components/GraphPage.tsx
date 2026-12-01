@@ -1,7 +1,7 @@
 import React from "react";
-import { ArrowRight } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import type { Diagnosis, Trace } from "../api/types";
-import { shortId } from "../lib/trace";
+import { documentLabel } from "../lib/trace";
 import { DAGGraphView } from "./DAGGraphView";
 import { TokenDiffView } from "./TokenDiffView";
 import { Empty } from "./ui";
@@ -16,22 +16,16 @@ export const GraphPage: React.FC<GraphPageProps> = ({ trace, diagnosis, onOpenEx
   <div className="page">
     <div className="page-head">
       <div>
-        <h1 className="page-title">Execution graph</h1>
-        <p className="page-sub">
-          {trace ? (
-            <>
-              {trace.document_id} <span className="mono">{shortId(trace.trace_id)}</span>
-            </>
-          ) : (
-            "No trace selected."
-          )}
-        </p>
+        <h1 className="page-title">How it ran</h1>
+        {trace ? <p className="page-sub">{documentLabel(trace.document_id)}</p> : null}
       </div>
-      <div className="page-actions">
-        <button className="btn" onClick={onOpenExplorer}>
-          Change trace <ArrowRight size={14} />
-        </button>
-      </div>
+      {trace ? (
+        <div className="page-actions">
+          <button className="btn" onClick={onOpenExplorer}>
+            <ArrowLeft size={14} /> Back to run
+          </button>
+        </div>
+      ) : null}
     </div>
 
     {trace ? (
@@ -43,11 +37,11 @@ export const GraphPage: React.FC<GraphPageProps> = ({ trace, diagnosis, onOpenEx
       <Empty
         action={
           <button className="btn btn--sm" onClick={onOpenExplorer}>
-            Open traces
+            Open runs
           </button>
         }
       >
-        Select a trace to see its stage graph and output comparison.
+        Choose a run to see what happened at each step.
       </Empty>
     )}
   </div>

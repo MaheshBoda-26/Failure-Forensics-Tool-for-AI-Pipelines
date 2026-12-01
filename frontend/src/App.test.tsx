@@ -25,7 +25,7 @@ it("opens a trace deep link and clears the workspace when the API key is removed
   render(<App />);
   const selected = await screen.findByRole("button", { name: /doc_second/ });
   expect(selected.getAttribute("aria-current")).toBe("true");
-  fireEvent.click(screen.getByRole("button", { name: "API key" }));
+  fireEvent.click(screen.getByRole("button", { name: "Access key" }));
   fireEvent.click(screen.getByRole("button", { name: "Clear key" }));
   await waitFor(() => expect(screen.queryByRole("button", { name: /doc_second/ })).toBeNull());
 });

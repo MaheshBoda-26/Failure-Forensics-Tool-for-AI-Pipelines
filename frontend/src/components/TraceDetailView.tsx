@@ -10,17 +10,16 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import type { Diagnosis, FailureCategory, StepScore, Trace } from "../api/types";
+import { checkLabel, formatEvidence, issueLabel } from "../lib/presentation";
 import {
   STEP_ORDER,
+  documentLabel,
   findSpan,
   formatCost,
   formatMs,
   formatPct,
-  humanize,
   relativeTime,
-  shortId,
   stepLabel,
-  totalTokens,
 } from "../lib/trace";
 import { TraceSpine } from "./TraceSpine";
 import { Empty, StatusPill } from "./ui";
@@ -110,7 +109,6 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
     window.setTimeout(() => setMessage(null), 4500);
   };
 
-  const tokens = totalTokens(trace);
   const allChecks: Array<{ check: string; passed: boolean }> = (
     diagnosis?.step_scores ?? []
   ).flatMap((score: StepScore) =>
@@ -137,22 +135,22 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
         ? "fail"
         : "neutral";
   const statusLabel = hasRootCause
-    ? "Failure"
+    ? "Problem found"
     : diagnosis
-      ? "No failure"
+      ? "No issues found"
       : trace.status === "failure"
-        ? "Failure"
-        : "Undiagnosed";
+        ? "Run failed"
+        : "Not checked";
 
   const handleConfirm = async () => {
     if (!diagnosis) return;
     try {
       setIsConfirming(true);
       await api.confirmDiagnosis(diagnosis.diagnosis_id, true);
-      notify("Diagnosis confirmed.");
+      notify("Finding confirmed.");
       await onRefreshTrace();
-    } catch (err: unknown) {
-      notify(`Could not confirm: ${(err as Error).message}`, true);
+    } catch {
+      notify("Could not confirm this finding. Please try again.", true);
     } finally {
       setIsConfirming(false);
     }
@@ -171,10 +169,10 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
         targetStep,
       );
       setShowOverrideMenu(false);
-      notify(`Override saved: ${humanize(next)} at ${stepLabel(targetStep)}.`);
+      notify(`Correction saved. ${issueLabel(next)} in “${stepLabel(targetStep)}”.`);
       await onRefreshTrace();
-    } catch (err: unknown) {
-      notify(`Could not override: ${(err as Error).message}`, true);
+    } catch {
+      notify("Could not save the correction. Please try again.", true);
     } finally {
       setIsConfirming(false);
     }
@@ -184,10 +182,10 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
     try {
       setIsDiagnosing(true);
       await api.runDiagnosis(trace.trace_id);
-      notify("Diagnosis complete.");
+      notify("Checks complete.");
       await onRefreshTrace();
-    } catch (err: unknown) {
-      notify(`Could not run diagnosis: ${(err as Error).message}`, true);
+    } catch {
+      notify("Could not check this run. Please try again.", true);
     } finally {
       setIsDiagnosing(false);
     }
@@ -196,9 +194,9 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
   const handleFlag = async () => {
     try {
       await api.flagTrace(trace.trace_id, "Flagged for manual review");
-      notify("Trace flagged for review.");
-    } catch (err: unknown) {
-      notify(`Could not flag trace: ${(err as Error).message}`, true);
+      notify("Run marked for review.");
+    } catch {
+      notify("Could not mark this run for review. Please try again.", true);
     }
   };
 
@@ -223,53 +221,47 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
         <div>
           {onBack ? (
             <button className="btn btn--ghost btn--sm detail__back" onClick={onBack}>
-              <ArrowLeft size={14} /> All traces
+              <ArrowLeft size={14} /> All runs
             </button>
           ) : null}
           <h2 className="detail__title">
-            Trace
+            {documentLabel(trace.document_id)}
             <StatusPill tone={statusTone}>{statusLabel}</StatusPill>
           </h2>
-          <div className="detail__meta">
-            <span className="mono">{shortId(trace.trace_id, 12)}</span>
-            <span>{trace.document_id}</span>
-            <span>{relativeTime(trace.created_at)}</span>
-            <span>{trace.spans?.length ?? 0} spans</span>
-          </div>
         </div>
 
         <div className="detail__actions">
           <button className="btn btn--sm" onClick={handleFlag}>
-            <Flag size={13} /> Flag
+            <Flag size={13} /> Mark for review
           </button>
           <button className="btn btn--sm" onClick={handleExport}>
-            <Download size={13} /> Export
+            <Download size={13} /> Download report
           </button>
         </div>
       </div>
 
       <div className="telemetry">
         <div className="telemetry__cell">
-          <div className="telemetry__label">Duration</div>
+          <div className="telemetry__label">Time taken</div>
           <div className="telemetry__value">{formatMs(trace.total_latency_ms)}</div>
         </div>
         <div className="telemetry__cell">
-          <div className="telemetry__label">Tokens</div>
-          <div className="telemetry__value">{tokens.toLocaleString()}</div>
+          <div className="telemetry__label">Steps recorded</div>
+          <div className="telemetry__value">{trace.spans?.length ?? 0}</div>
         </div>
         <div className="telemetry__cell">
-          <div className="telemetry__label">Cost</div>
+          <div className="telemetry__label">Estimated cost</div>
           <div className="telemetry__value">{formatCost(trace.total_cost_usd)}</div>
         </div>
         <div className="telemetry__cell">
-          <div className="telemetry__label">Checks</div>
+          <div className="telemetry__label">Checks passed</div>
           <div className="telemetry__value">
             {allChecks.length > 0 ? `${passedChecks}/${allChecks.length}` : "—"}
           </div>
         </div>
         <div className="telemetry__cell">
-          <div className="telemetry__label">Pipeline</div>
-          <div className="telemetry__value">{trace.pipeline_version || "0.1.0"}</div>
+          <div className="telemetry__label">Started</div>
+          <div className="telemetry__value">{relativeTime(trace.created_at)}</div>
         </div>
       </div>
 
@@ -283,11 +275,11 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                 disabled={!onBack}
               >
                 <ArrowLeft size={13} />
-                {onBack ? "Back to traces" : "Traces"}
+                {onBack ? "Back to runs" : "Runs"}
               </button>
             }
           >
-            This trace has no recorded stages.
+            No steps were recorded for this run.
           </Empty>
         ) : (
           <>
@@ -302,7 +294,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
           <section className="panel">
             <div className="panel__head">
               <div>
-                <h2 className="panel__title">Diagnosis</h2>
+                <h2 className="panel__title">Findings</h2>
               </div>
               {diagnosis ? (
                 <StatusPill
@@ -311,10 +303,10 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                   }
                 >
                   {diagnosis.overridden
-                    ? "Overridden"
+                    ? "Corrected"
                     : diagnosis.confirmed
                       ? "Confirmed"
-                      : "Unconfirmed"}
+                      : "Awaiting review"}
                 </StatusPill>
               ) : null}
             </div>
@@ -324,17 +316,18 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                 <div className="verdict">
                   <div>
                     <p className="verdict__label">
-                      {hasRootCause ? "Root cause" : "Result"}
+                      {hasRootCause ? "Where it went wrong" : "Result"}
                     </p>
                     <p className={`verdict__value${hasRootCause ? " is-fail" : ""}`}>
                       {hasRootCause
-                        ? `${humanize(category)} at ${stepLabel(rootStep)}`
-                        : "No deterministic failure"}
+                        ? stepLabel(rootStep)
+                        : "No issues found"}
                     </p>
+                    {hasRootCause && category ? <p>{issueLabel(category)}</p> : null}
                   </div>
                   <dl className="verdict__facts">
                     <div>
-                      <dt>Confidence</dt>
+                      <dt>Certainty</dt>
                       <dd>{formatPct(diagnosis.confidence, 1)}</dd>
                     </div>
                   </dl>
@@ -342,18 +335,18 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
 
                 {diagnosis.degraded_reason ? (
                   <div className="notice is-warn" role="status" style={{ margin: "8px 0" }}>
-                    Diagnosis computed on redacted spans: {diagnosis.degraded_reason}
+                    Some information was hidden for privacy, so the app could not run every check.
                   </div>
                 ) : null}
 
                 {diagnosis.evidence_chain?.length ? (
                   <div className={`evidence${hasRootCause ? " is-fail" : ""}`}>
                     <p className="evidence__label">
-                      Evidence
+                      What we found
                     </p>
                     {diagnosis.evidence_chain.map((item, index) => (
                       <p className="evidence__item" key={`${item}-${index}`}>
-                        {item}
+                        {formatEvidence(item)}
                       </p>
                     ))}
                   </div>
@@ -361,17 +354,17 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
 
                 {diagnosis.step_scores?.length ? (
                   <details className="scores">
-                    <summary>Stage checks</summary>
+                    <summary>Step-by-step checks</summary>
                     <div className="table-wrap">
                       <table className="table table--scores">
                         <thead>
                           <tr>
-                            <th scope="col">Stage</th>
+                            <th scope="col">Step</th>
                             <th scope="col" className="num">
-                              Local
+                              This step
                             </th>
                             <th scope="col" className="num">
-                              Global
+                              Including earlier steps
                             </th>
                             <th scope="col">Checks</th>
                           </tr>
@@ -384,7 +377,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                               <td className="num">{formatPct(score.global_fidelity)}</td>
                               <td>
                                 {Object.entries(score.deterministic_checks).length === 0 ? (
-                                  <span className="faint">none</span>
+                                  <span className="faint">No checks recorded</span>
                                 ) : (
                                   Object.entries(score.deterministic_checks).map(
                                     ([check, ok]) => (
@@ -392,8 +385,8 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                                         className={`check ${ok ? "is-pass" : "is-fail"}`}
                                         key={check}
                                       >
-                                        {ok ? <Check size={11} /> : <X size={11} />}
-                                        {check}
+                                        {ok ? <Check size={11} aria-hidden="true" /> : <X size={11} aria-hidden="true" />}
+                                        {ok ? "Passed" : "Failed"} · {checkLabel(check)}
                                       </span>
                                     ),
                                   )
@@ -414,7 +407,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                     disabled={isConfirming}
                   >
                     <Check size={13} />
-                    {isConfirming ? "Saving" : "Confirm diagnosis"}
+                    {isConfirming ? "Saving" : "Confirm finding"}
                   </button>
 
                   <div className="menu-anchor">
@@ -432,7 +425,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                       aria-expanded={showOverrideMenu}
                       disabled={isConfirming}
                     >
-                      Override <ChevronDown size={13} />
+                      Correct finding <ChevronDown size={13} />
                     </button>
 
                     {showOverrideMenu ? (
@@ -442,13 +435,13 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                           onClick={() => setShowOverrideMenu(false)}
                           aria-hidden="true"
                         />
-                        <div className="popover popover--menu" role="menu" aria-label="Override category">
+                        <div className="popover popover--menu" role="menu" aria-label="Correct finding">
                           <div style={{ padding: "6px 10px", borderBottom: "1px solid var(--border, #e5e7eb)" }}>
                             <label
                               htmlFor="override-step-select"
                               style={{ display: "block", fontSize: 11, marginBottom: 4, opacity: 0.75 }}
                             >
-                              Failing stage
+                              Step with the problem
                             </label>
                             <select
                               id="override-step-select"
@@ -471,7 +464,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                               role="menuitem"
                               onClick={() => handleOverride(option)}
                             >
-                              {humanize(option)}
+                              {issueLabel(option)}
                             </button>
                           ))}
                         </div>
@@ -492,11 +485,11 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                       disabled={isDiagnosing}
                     >
                       <Activity size={13} />
-                      {isDiagnosing ? "Running" : "Run diagnosis"}
+                      {isDiagnosing ? "Checking" : "Check this run"}
                     </button>
                   }
                 >
-                  No diagnosis stored for this trace.
+                  This run has not been checked yet.
                 </Empty>
                 {messageNode ? <div className="panel__actions">{messageNode}</div> : null}
               </div>
@@ -504,13 +497,13 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
           </section>
 
           <details className="panel payload-disclosure">
-            <summary>Stage payload · {stepLabel(selectedStep)}</summary>
+            <summary>Technical details · {stepLabel(selectedStep)}</summary>
 
             <div className="panel__body">
               {currentSpan ? (
                 <div className="payload__grid">
                   <div>
-                    <p className="payload__label">Input</p>
+                    <p className="payload__label">What this step received</p>
                     <pre className="code">
                       {currentSpan.prompt ||
                         renderSpanJson(currentSpan.input_json, {
@@ -520,7 +513,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                     </pre>
                   </div>
                   <div>
-                    <p className={`payload__label${isFailingStep ? " is-fail" : ""}`}>Output</p>
+                    <p className={`payload__label${isFailingStep ? " is-fail" : ""}`}>What this step returned</p>
                     <pre className={`code${isFailingStep ? " is-fail" : ""}`}>
                       {formatRawOrJson(currentSpan.raw_response) ||
                         renderSpanJson(currentSpan.output_json, {
@@ -532,7 +525,7 @@ export const TraceDetailView: React.FC<TraceDetailViewProps> = ({
                   </div>
                 </div>
               ) : (
-                <Empty>No payload recorded for this stage.</Empty>
+                <Empty>No details were recorded for this step.</Empty>
               )}
             </div>
           </details>

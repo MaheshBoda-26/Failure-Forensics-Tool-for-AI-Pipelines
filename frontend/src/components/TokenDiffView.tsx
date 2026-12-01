@@ -1,6 +1,7 @@
 import React from "react";
 import type { Diagnosis, Trace } from "../api/types";
-import { humanize, stepLabel } from "../lib/trace";
+import { documentTypeLabel, issueLabel } from "../lib/presentation";
+import { documentLabel, formatPct, stepLabel } from "../lib/trace";
 
 interface TokenDiffViewProps {
   trace: Trace;
@@ -68,16 +69,16 @@ export const TokenDiffView: React.FC<TokenDiffViewProps> = ({ trace, diagnosis }
         trace_id: trace.trace_id,
         step: rootSpan?.step_name ?? null,
         output: outputJson,
-        validation_status: "VALID",
+        validation_status: diagnosis ? "VALID" : "NOT_CHECKED",
       };
 
   return (
     <section className="panel">
       <div className="panel__head">
         <div>
-          <h2 className="panel__title">Output comparison</h2>
+          <h2 className="panel__title">Expected and actual results</h2>
           <p className="panel__hint">
-            {trace.document_id}, pass criteria against the observed output
+            {documentLabel(trace.document_id)}
           </p>
         </div>
         <div className="diff__counts">
@@ -94,31 +95,44 @@ export const TokenDiffView: React.FC<TokenDiffViewProps> = ({ trace, diagnosis }
 
       <div className="diff__grid">
         <div className="diff__pane">
-          <p className="diff__label">Pass criteria</p>
-          <pre className="code">{JSON.stringify(criteria, null, 2)}</pre>
-          <p className="diff__note">
+          <p className="diff__label">What we expected</p>
+          <p>
             {trace.expected_type
-              ? `Ground-truth label: ${trace.expected_type}${
-                  observedDocType ? ` (classified as ${observedDocType})` : ""
-                }.`
-              : "Ground truth not available for this document; deterministic checks still apply."}
+              ? `Document type: ${documentTypeLabel(trace.expected_type)}.`
+              : "No document type was specified in advance."}
           </p>
         </div>
 
         <div className="diff__pane">
-          <p className={`diff__label${hasRootCause ? " is-fail" : ""}`}>Observed output</p>
-          <pre className={`code${hasRootCause ? " is-fail" : ""}`}>
-            {JSON.stringify(observed, null, 2)}
-          </pre>
-          <p className={`diff__note${hasRootCause ? " is-fail" : ""}`}>
-            {hasRootCause
-              ? `${humanize(effectiveCategory)} at ${stepLabel(rootCauseStep)}, ${(
-                  (diagnosis?.confidence ?? 0) * 100
-                ).toFixed(1)}% confidence.`
-              : "No deterministic failure detected."}
+          <p className={`diff__label${hasRootCause ? " is-fail" : ""}`}>What happened</p>
+          <p>
+            {observedDocType
+              ? `The app chose: ${documentTypeLabel(observedDocType)}.`
+              : "No document type was recorded."}
           </p>
+          {hasRootCause ? (
+            <p className="diff__note is-fail">
+              {issueLabel(effectiveCategory)} in “{stepLabel(rootCauseStep)}” ({formatPct(diagnosis?.confidence, 1)} certainty).
+            </p>
+          ) : diagnosis ? <p className="diff__note">No issues found.</p> : null}
         </div>
       </div>
+
+      <details className="payload-disclosure">
+        <summary>Technical details</summary>
+        <div className="diff__grid">
+          <div className="diff__pane">
+            <p className="diff__label">Checks used</p>
+            <pre className="code">{JSON.stringify(criteria, null, 2)}</pre>
+          </div>
+          <div className="diff__pane">
+            <p className="diff__label">Recorded result</p>
+            <pre className={`code${hasRootCause ? " is-fail" : ""}`}>
+              {JSON.stringify(observed, null, 2)}
+            </pre>
+          </div>
+        </div>
+      </details>
     </section>
   );
 };

@@ -1135,11 +1135,14 @@ a {
 
 .trace-row__doc {
   display: block;
-  margin-top: 4px;
   overflow: hidden;
   font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.trace-row__top .pill {
+  flex-shrink: 0;
 }
 
 .trace-row__meta {
@@ -1733,7 +1736,6 @@ pre.code.is-fail {
   font-size: 12px;
   font-weight: 400;
   text-align: center;
-  white-space: nowrap;
 }
 
 .matrix th:first-child {
@@ -2348,7 +2350,7 @@ pre.code.is-fail {
 .trace-feature > .panel { border: 0; border-radius: 0; background: transparent; }
 .trace-feature .empty { color: #dfeded; }
 .timing-chart { padding: 0 clamp(18px,3vw,36px) 24px; }
-.timing-row { display: grid; grid-template-columns: minmax(98px,1fr) minmax(24px,4fr) 72px 85px; gap: 12px; align-items: center; min-height: 41px; border-top: 1px solid #36535a; }
+.timing-row { display: grid; grid-template-columns: minmax(138px,1fr) minmax(24px,4fr) 64px 114px; gap: 12px; align-items: center; min-height: 41px; border-top: 1px solid #36535a; }
 .timing-label { font-size: 14px; }
 .timing-track { height: 100%; position: relative; background: repeating-linear-gradient(to right,#37545a 0 1px,transparent 1px 25%); }
 .timing-track i { position: absolute; top: calc(50% - 4px); height: 8px; min-width: 3px; border-radius: 2px; background: #80cbbd; }
