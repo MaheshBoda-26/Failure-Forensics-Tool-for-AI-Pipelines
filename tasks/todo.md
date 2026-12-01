@@ -120,3 +120,14 @@
 
 - `make check` passed with 697 tests passed and 25 PostgreSQL-dependent tests skipped locally. GitHub's Python, PostgreSQL, and frontend checks all passed.
 - The [manual GitHub run](https://github.com/MaheshBoda-26/Failure-Forensics-Tool-for-AI-Pipelines/actions/runs/46602355944) passed the live test. The redacted trace recorded 2,919 tokens on `minimaxai/minimax-m3.1-flash`, estimated $0.00 cost, and a clean diagnosis for `invoice_001`.
+
+## Plain-language web demo
+
+- [x] Rewrite the home page, navigation, document form, run details, diagram, and results pages for a first-time audience.
+- [x] Keep run actions and detailed evidence available and verify them with the frontend tests and build.
+- [x] Refresh the local preview and check the demo path in the browser.
+
+### Plain-language demo review
+
+- All 44 frontend tests, the production build, and `git diff --check` passed.
+- Browser checks covered Home, Runs, How it ran, Results, and the document form at 375, 768, and 1440 pixels. The form opened by keyboard, kept focus inside, and returned focus when dismissed. No browser page errors, failed preview requests, or page-width overflow were observed.

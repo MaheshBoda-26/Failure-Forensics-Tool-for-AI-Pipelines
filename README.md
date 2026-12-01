@@ -247,15 +247,15 @@ environment condition, not a code result.
 `make run-web` builds the React app and serves it from FastAPI at
 `http://127.0.0.1:8000`.
 
-Use **Inspect failure** on Overview to show a recorded root cause and its
-evidence. Use **Run document** in the header to run one sample or your own text.
-The app opens the new trace when the run completes.
+On **Home**, choose **See what went wrong** to open a recorded mistake and
+its evidence. Choose **Check a document** in the header to try a saved example
+or enter your own text in live mode. The app opens the result when it finishes.
 
 | Tab | What it shows |
 |---|---|
-| **Overview** | A recorded failure, its pipeline stages, and recent traces |
-| **Traces** | Search, filters, stage checks, evidence, and the selected trace's execution graph |
-| **Analytics** | Failure rates, evals, spend, and the optional 15-document batch |
+| **Home** | An example of a mistake, the steps that led to it, and recent runs |
+| **Runs** | Find a document, review what the app found, and choose **How it ran** to see the steps |
+| **Results** | Compare problems and costs across runs, check 15 samples, or run follow-up checks |
 
 For authenticated deployments, use the key icon in the header to set an API key
 for this browser.
