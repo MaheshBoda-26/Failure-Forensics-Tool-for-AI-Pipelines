@@ -1,0 +1,106 @@
+import { fileURLToPath } from "node:url";
+
+import { chromium, expect, test, type BrowserContext, type Page } from "@playwright/test";
+
+/**
+ * Load the *packaged* extension into bundled Chromium and drive the real panel.
+ *
+ * What this proves that the jsdom tests cannot:
+ * - the built manifest is accepted by Chromium at all;
+ * - the side panel page renders from the packaged assets;
+ * - the toolbar behavior registers in a real service worker;
+ * - local checks make no network request;
+ * - a reload starts from an empty draft (nothing was persisted).
+ *
+ * What it deliberately does not do: sign in to a chatbot. Reading a provider
+ * page is outside this extension's design, and the copy/paste path is the same
+ * for every site.
+ */
+const extensionPath = fileURLToPath(new URL("../../dist-extension", import.meta.url));
+
+let context: BrowserContext;
+let extensionId: string;
+
+test.beforeAll(async () => {
+  context = await chromium.launchPersistentContext("", {
+    channel: "chromium",
+    headless: true,
+    args: [
+      `--disable-extensions-except=${extensionPath}`,
+      `--load-extension=${extensionPath}`,
+    ],
+  });
+  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker"));
+  extensionId = new URL(worker.url()).host;
+});
+
+test.afterAll(async () => {
+  await context?.close();
+});
+
+async function openPanel(): Promise<Page> {
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${extensionId}/panel.html`);
+  await expect(page.getByRole("heading", { name: "Reply check" })).toBeVisible();
+  return page;
+}
+
+test("the packaged extension loads and registers the side panel", async () => {
+  const page = await openPanel();
+  const manifest = await page.evaluate(() =>
+    fetch(chrome.runtime.getURL("manifest.json")).then((response) => response.json()),
+  );
+
+  expect(manifest.manifest_version).toBe(3);
+  expect(manifest.side_panel.default_path).toBe("panel.html");
+  expect(manifest.permissions.sort()).toEqual(["sidePanel", "storage"]);
+  expect(manifest.content_scripts).toBeUndefined();
+  expect(manifest.host_permissions).toBeUndefined();
+  await page.close();
+});
+
+test("the sample invoice shows one pass and one failure, and a fixed reply passes both", async () => {
+  const page = await openPanel();
+
+  await page.getByRole("button", { name: "Load invoice example" }).click();
+  await expect(page.getByText("Fails")).toHaveCount(1);
+  await expect(page.getByText("Passes")).toHaveCount(1);
+  await expect(page.getByText(/has no top-level key "total"/)).toBeVisible();
+
+  await page.getByRole("button", { name: "Use the fixed invoice" }).click();
+  await page.getByRole("button", { name: "Check this reply" }).click();
+  await expect(page.getByText("Changed: has-total.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Reply 2" })).toBeVisible();
+  await expect(page.getByText("Passes")).toHaveCount(3);
+
+  await page.close();
+});
+
+test("local checks make no network request", async () => {
+  const page = await openPanel();
+  const external: string[] = [];
+  page.on("request", (request) => {
+    const url = request.url();
+    if (!url.startsWith("chrome-extension://") && !url.startsWith("data:")) external.push(url);
+  });
+
+  await page.getByRole("button", { name: "Load invoice example" }).click();
+  await page.getByRole("button", { name: "Use the fixed invoice" }).click();
+  await page.getByRole("button", { name: "Check this reply" }).click();
+  await expect(page.getByRole("heading", { name: "Reply 2" })).toBeVisible();
+
+  expect(external).toEqual([]);
+  await page.close();
+});
+
+test("reopening the panel starts from an empty draft", async () => {
+  const page = await openPanel();
+  await page.getByRole("button", { name: "Load invoice example" }).click();
+  await expect(page.getByLabel("Reply you received")).not.toHaveValue("");
+
+  await page.reload();
+
+  await expect(page.getByLabel("Reply you received")).toHaveValue("");
+  await expect(page.getByLabel("Prompt you sent")).toHaveValue("");
+  await page.close();
+});
