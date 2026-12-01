@@ -9,6 +9,7 @@ import type {
   Trace,
 } from "./api/types";
 import { AnalyticsView } from "./components/AnalyticsView";
+import { ChatReviewsView } from "./components/ChatReviewsView";
 import { GraphPage } from "./components/GraphPage";
 import { Header, NavTab } from "./components/Header";
 import { Overview } from "./components/Overview";
@@ -20,6 +21,7 @@ const HASHES: Record<NavTab, string> = {
   explorer: "#/traces",
   dag: "#/graph",
   analytics: "#/analytics",
+  chat: "#/chat",
 };
 
 function tabFromHash(): NavTab {
@@ -27,6 +29,7 @@ function tabFromHash(): NavTab {
   if (segment === "traces") return "explorer";
   if (segment === "graph") return "dag";
   if (segment === "analytics") return "analytics";
+  if (segment === "chat") return "chat";
   return "home";
 }
 
@@ -61,6 +64,7 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
   const [activeTab, setActiveTabState] = useState<NavTab>(() => tabFromHash());
   const [traces, setTraces] = useState<Trace[]>([]);
   const [requestedTraceId, setRequestedTraceId] = useState<string | null>(null);
+  const [requestedChatCaseId, setRequestedChatCaseId] = useState<string | null>(null);
   const [directTrace, setDirectTrace] = useState<{
     id: string;
     trace: Trace | null;
@@ -134,6 +138,9 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
         setActiveTabState("dag");
       } else if (segment === "analytics") {
         setActiveTabState("analytics");
+      } else if (segment === "chat") {
+        setActiveTabState("chat");
+        setRequestedChatCaseId(id ? decodeTraceId(id) : null);
       } else {
         setActiveTabState("home");
       }
@@ -199,6 +206,7 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
     setActiveTabState(tab);
     setTraceDetailOpen(false);
     if (tab === "explorer") setRequestedTraceId(null);
+    if (tab === "chat") setRequestedChatCaseId(null);
     if (window.location.hash !== HASHES[tab]) {
       window.location.hash = HASHES[tab];
     }
@@ -210,6 +218,15 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
     setRequestedTraceId(traceId);
     setTraceDetailOpen(true);
     const next = `#/traces/${encodeURIComponent(traceId)}`;
+    if (window.location.hash !== next) {
+      window.location.hash = next;
+    }
+  };
+
+  const openChatCase = (caseId: string) => {
+    setRequestedChatCaseId(caseId);
+    setActiveTabState("chat");
+    const next = `#/chat/cases/${encodeURIComponent(caseId)}`;
     if (window.location.hash !== next) {
       window.location.hash = next;
     }
@@ -329,6 +346,15 @@ const Workspace: React.FC<{ onApiKeyChange: () => Promise<void> }> = ({ onApiKey
               trace={selectedTrace}
               diagnosis={selectedDiagnosis}
               onOpenExplorer={() => selectedTrace ? handleInspect(selectedTrace.trace_id) : setActiveTab("explorer")}
+            />
+          ) : null}
+
+          {activeTab === "chat" ? (
+            <ChatReviewsView
+              enabled={!!runtime?.chat_reviews_enabled}
+              requestedCaseId={requestedChatCaseId}
+              onOpenCase={openChatCase}
+              onBack={() => setActiveTab("chat")}
             />
           ) : null}
 

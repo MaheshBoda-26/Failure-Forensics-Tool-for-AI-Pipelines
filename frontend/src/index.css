@@ -2389,3 +2389,40 @@ pre.code.is-fail {
 
 .timing-row.is-fail .timing-label { color: #ffbc98; }
 .timing-row.is-empty .timing-state { color: #c5d2d3; }
+
+/* ------------------------------------------------------------------
+   Chat reviews (browser extension cases)
+   A saved chatbot exchange is evidence the user brought in, not a
+   pipeline trace: no stage spine, no root-cause step, no telemetry.
+   ------------------------------------------------------------------ */
+.reviews { display: flex; flex-direction: column; gap: 20px; padding: 24px; }
+.reviews__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.reviews__title h2 { margin: 0 0 4px; font-size: 22px; letter-spacing: -0.015em; }
+.reviews__row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.review-block { border-top: 1px solid var(--rule); padding-top: 16px; }
+.review-block > h3 { margin: 0 0 10px; font-size: 14px; }
+.review-text { margin: 0 0 8px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--raised); font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; }
+.review-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.review-list li { border-bottom: 1px solid var(--rule); }
+.review-row { display: flex; flex-direction: column; gap: 4px; width: 100%; padding: 12px 4px; border: 0; background: transparent; text-align: left; cursor: pointer; font: inherit; color: inherit; }
+.review-row:hover { background: var(--hover); }
+.review-row__prompt { font-weight: 600; }
+.review-row__meta { color: var(--faint); font-size: 12px; }
+.field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.field > span { color: var(--muted); font-size: 12px; font-weight: 600; }
+.field--inline { flex-direction: row; align-items: center; gap: 8px; margin-bottom: 0; }
+.findings { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.finding { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--raised); }
+.finding--pass { border-left: 3px solid var(--positive); }
+.finding--fail { border-left: 3px solid var(--negative); }
+.finding--unassessable { border-left: 3px solid var(--ochre); }
+.finding__rule { margin: 0; font-size: 12px; font-weight: 600; }
+.finding__explanation { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.badge--pass { background: var(--pill-positive-bg); color: var(--pill-positive-ink); }
+.badge--fail { background: var(--pill-negative-bg); color: var(--pill-negative-ink); }
+.badge--unassessable { background: var(--pill-warning-bg); color: var(--pill-warning-ink); }
+.attempts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 16px; }
+.attempt { border-top: 1px solid var(--rule); padding-top: 12px; }
+.attempt h4 { margin: 0; font-size: 13px; }
+.finding .evidence { margin: 8px 0 0; padding: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; font-family: var(--font-mono); font-size: 11px; white-space: pre-wrap; word-break: break-word; max-height: 200px; overflow: auto; }

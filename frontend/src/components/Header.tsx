@@ -12,7 +12,7 @@ import type { DocumentType, PipelineRunRequest, RuntimeStatus } from "../api/typ
 import { documentTypeLabel } from "../lib/presentation";
 import { SpineMark } from "./ui";
 
-export type NavTab = "home" | "explorer" | "dag" | "analytics";
+export type NavTab = "home" | "explorer" | "dag" | "analytics" | "chat";
 
 interface HeaderProps {
   activeTab: NavTab;
@@ -28,10 +28,11 @@ interface HeaderProps {
   onApiKeyChange: () => Promise<void>;
 }
 
-const TABS: Array<{ id: NavTab; label: string }> = [
+const TABS: Array<{ id: NavTab; label: string; requiresChatReviews?: boolean }> = [
   { id: "home", label: "Home" },
   { id: "explorer", label: "Runs" },
   { id: "analytics", label: "Results" },
+  { id: "chat", label: "Replies", requiresChatReviews: true },
 ];
 
 const SAMPLE_PRESETS: Array<{
@@ -233,7 +234,7 @@ export const Header: React.FC<HeaderProps> = ({
           <span className="brand__name">Failure Forensics</span>
         </button>
         <nav className="nav" aria-label="Main">
-          {TABS.map((tab) => (
+          {TABS.filter((tab) => !tab.requiresChatReviews || runtime?.chat_reviews_enabled).map((tab) => (
             <button
               key={tab.id}
               className="nav-item"
