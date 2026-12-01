@@ -272,6 +272,11 @@ class Settings(BaseSettings):
         ),
     )
 
+    source_checks_enabled: bool = Field(
+        default=False,
+        description="Enable transient source checks for authenticated workspaces.",
+    )
+
     # --- Auth / multi-tenancy (spec 04) ---
     auth_enabled: bool = Field(
         default=False,

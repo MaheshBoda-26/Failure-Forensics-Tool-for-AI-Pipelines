@@ -55,6 +55,14 @@ from forensics.models import (
     TraceStatus,
 )
 from forensics.queue import Job, JobStatus, get_queue
+from forensics.source_checks import (
+    Preview,
+    SourceReport,
+    SourceRequest,
+    SourceText,
+    preview_source_check,
+    run_source_check,
+)
 from forensics.storage import get_storage as _get_storage_factory
 from forensics.storage_base import StorageBase
 
@@ -465,6 +473,7 @@ def runtime_status(
         },
         "check_plugins_count": len(plugins),
         "chat_reviews_enabled": chat_reviews_capability(),
+        "source_checks_enabled": settings.source_checks_enabled and settings.auth_enabled,
         "pipeline_version": settings.pipeline_version,
     }
 
@@ -1376,6 +1385,34 @@ def delete_chat_case(
     if not get_storage().delete_chat_case(case_id, tenant_scope(tenant)):
         raise HTTPException(status_code=404, detail="Chat case not found")
     return {"deleted": True}
+
+
+def _authorize_source_check(authorization: str | None) -> None:
+    settings = get_settings()
+    if not settings.auth_enabled or not settings.source_checks_enabled:
+        raise HTTPException(status_code=404, detail="Source checks are not enabled")
+    get_current_tenant(authorization, scope="write")
+
+
+@app.post("/source-checks/preview", response_model=Preview)
+def post_source_check_preview(
+    body: SourceText,
+    authorization: Annotated[str | None, Header()] = None,
+) -> Preview:
+    _authorize_source_check(authorization)
+    return preview_source_check(body)
+
+
+@app.post("/source-checks", response_model=SourceReport)
+async def post_source_check(
+    body: SourceRequest,
+    authorization: Annotated[str | None, Header()] = None,
+) -> SourceReport:
+    await asyncio.to_thread(_authorize_source_check, authorization)
+    try:
+        return await run_source_check(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 # Mount static files if frontend/dist exists
