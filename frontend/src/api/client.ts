@@ -1,4 +1,9 @@
+import type { ChatAttemptRequest, ChatCaseRequest } from "../lib/chatReview";
 import {
+  ChatAttempt,
+  ChatCase,
+  ChatCaseDetail,
+  ChatCaseSummary,
   Trace,
   Diagnosis,
   AnalyticsSnapshot,
@@ -169,5 +174,47 @@ export const api = {
       method: "POST",
     });
     return handleResponse<{ status: string; traces_saved: number }>(res);
+  },
+
+  async getChatCases(limit: number = 50, offset: number = 0): Promise<ChatCaseSummary[]> {
+    const res = await apiFetch(`${API_BASE}/chat/cases?limit=${limit}&offset=${offset}`);
+    return handleResponse<ChatCaseSummary[]>(res);
+  },
+
+  async getChatCase(caseId: string, signal?: AbortSignal): Promise<ChatCaseDetail> {
+    const res = await apiFetch(`${API_BASE}/chat/cases/${encodeURIComponent(caseId)}`, { signal });
+    return handleResponse<ChatCaseDetail>(res);
+  },
+
+  async saveChatCase(caseId: string, body: ChatCaseRequest): Promise<ChatCase> {
+    const res = await apiFetch(`${API_BASE}/chat/cases/${encodeURIComponent(caseId)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return handleResponse<ChatCase>(res);
+  },
+
+  async addChatAttempt(
+    caseId: string,
+    attemptId: string,
+    body: ChatAttemptRequest,
+  ): Promise<ChatAttempt> {
+    const res = await apiFetch(
+      `${API_BASE}/chat/cases/${encodeURIComponent(caseId)}/attempts/${encodeURIComponent(attemptId)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
+    return handleResponse<ChatAttempt>(res);
+  },
+
+  async deleteChatCase(caseId: string): Promise<{ deleted: boolean }> {
+    const res = await apiFetch(`${API_BASE}/chat/cases/${encodeURIComponent(caseId)}`, {
+      method: "DELETE",
+    });
+    return handleResponse<{ deleted: boolean }>(res);
   },
 };

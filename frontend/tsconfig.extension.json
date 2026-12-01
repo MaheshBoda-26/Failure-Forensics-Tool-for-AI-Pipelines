@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": []
+  },
+  "include": [
+    "extension/chrome.d.ts",
+    "extension/vite-env.d.ts",
+    "extension/background.ts",
+    "extension/src/**/*.ts",
+    "extension/src/**/*.tsx",
+    "src/lib/chatReview.ts",
+    "src/lib/chatWorkspace.ts",
+    "src/components/FindingsList.tsx"
+  ],
+  "exclude": ["extension/src/**/*.test.ts", "extension/src/**/*.test.tsx"]
+}

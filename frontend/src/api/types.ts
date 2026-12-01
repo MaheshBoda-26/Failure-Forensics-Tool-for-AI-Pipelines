@@ -1,3 +1,7 @@
+import type { ChatDisposition, ChatRedaction, ChatRule, ChatRuleType, ChatSource } from "../lib/chatReview";
+
+export type { ChatDisposition, ChatRedaction, ChatRule, ChatRuleType, ChatSource };
+
 export type TraceStatus = "success" | "failure" | "degraded";
 
 export type DocumentType =
@@ -287,5 +291,52 @@ export interface RuntimeStatus {
   prices_configured: boolean;
   spend_caps_usd: { per_run: number; global: number };
   check_plugins_count: number;
+  chat_reviews_enabled: boolean;
   pipeline_version: string;
+}
+
+/** A reviewed chatbot exchange, as stored by the workspace. */
+export interface ChatCase {
+  case_id: string;
+  tenant_id: string;
+  schema_version: number;
+  rule_engine_version: number;
+  source: ChatSource;
+  prompt: string;
+  reply: string;
+  reference: string | null;
+  rules: ChatRule[];
+  disposition: ChatDisposition;
+  note: string | null;
+  redactions: ChatRedaction[];
+  created_at: string;
+}
+
+/** A later reply compared against an existing case's rules. */
+export interface ChatAttempt {
+  attempt_id: string;
+  case_id: string;
+  tenant_id: string;
+  reply: string;
+  prompt: string | null;
+  same_prompt: boolean;
+  source: ChatSource;
+  redactions: ChatRedaction[];
+  created_at: string;
+}
+
+export interface ChatCaseDetail extends ChatCase {
+  attempts: ChatAttempt[];
+}
+
+/** List-row view: enough to render one line, without the full transcript. */
+export interface ChatCaseSummary {
+  case_id: string;
+  tenant_id: string;
+  source: ChatSource;
+  disposition: ChatDisposition;
+  prompt_excerpt: string;
+  rule_count: number;
+  redaction_count: number;
+  created_at: string;
 }
