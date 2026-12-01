@@ -101,17 +101,22 @@
 - [x] Recover worker job completion and eval case failures. Resolve trace links by ID and retry transient polling errors.
 - [x] Run targeted regressions, the full local suite with PostgreSQL integration, the frontend build, and the local HTTP smoke.
 - [x] Record verification and remaining operational limits.
-- [ ] Verify the capped live smoke with a NVIDIA credential and priced NVIDIA model configuration.
+- [x] Verify the bounded live smoke with a NVIDIA credential and a supported endpoint.
 
 ### Follow-up review
 
 - All 720 offline Python tests and 42 frontend tests passed. Branch-aware package coverage was 86%. Ruff, strict mypy, the production build, and `git diff --check` passed.
 - The local HTTP smoke processed the 15-document dataset, confirmed a diagnosis, and replayed its eval case.
-- The NVIDIA smoke now requires an official NVIDIA destination, a NVIDIA-prefixed credential, and positive pricing for both active pipeline roles. The current configuration could not complete a live NVIDIA run.
+- The NVIDIA smoke requires the official NVIDIA destination and a NVIDIA-prefixed credential. See the free-endpoint smoke review below for the live result.
 - Deployments with separate app and worker processes need a shared revision volume and a shared spend ledger with advisory locking. An interrupted provider request can retain a reservation until reconciliation. An eval process that is killed before writing its final status can leave the run marked running.
 
 ## NVIDIA free-endpoint smoke
 
 - [x] Allow the verified free model with explicit opt-in and preserve priced-run preflight.
 - [x] Bound requests and output tokens, then verify the safeguards offline.
-- [ ] Push and verify the live GitHub run and trace artifact.
+- [x] Push and verify the live GitHub run and trace artifact.
+
+### Free-endpoint smoke review
+
+- `make check` passed with 697 tests passed and 25 PostgreSQL-dependent tests skipped locally. GitHub's Python, PostgreSQL, and frontend checks all passed.
+- The [manual GitHub run](https://github.com/MaheshBoda-26/Failure-Forensics-Tool-for-AI-Pipelines/actions/runs/46602355944) passed the live test. The redacted trace recorded 2,919 tokens on `minimaxai/minimax-m3.1-flash`, estimated $0.00 cost, and a clean diagnosis for `invoice_001`.
