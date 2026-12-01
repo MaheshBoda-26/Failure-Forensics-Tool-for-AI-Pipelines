@@ -106,14 +106,14 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     env:
-      FORENSICS_LIVE_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
       FORENSICS_LIVE_TRACE_DIR: data/live-smoke
       # Both configured pipeline roles use the same model in .env.example.
-      # The smoke skips if repository cost rates (USD per 1M tokens) are unset.
-      PIPELINE_MODEL_PRICE_IN: ${{ vars.NIM_PIPELINE_PRICE_IN }}
-      PIPELINE_MODEL_PRICE_OUT: ${{ vars.NIM_PIPELINE_PRICE_OUT }}
-      PIPELINE_FALLBACK_MODEL_PRICE_IN: ${{ vars.NIM_PIPELINE_PRICE_IN }}
-      PIPELINE_FALLBACK_MODEL_PRICE_OUT: ${{ vars.NIM_PIPELINE_PRICE_OUT }}
+      # With neither rate set, the test allows only the supported free endpoint.
+      FORENSICS_LIVE_ALLOW_FREE: ${{ (vars.NIM_PIPELINE_PRICE_IN == '' && vars.NIM_PIPELINE_PRICE_OUT == '') && '1' || '0' }}
+      PIPELINE_MODEL_PRICE_IN: ${{ vars.NIM_PIPELINE_PRICE_IN || '0' }}
+      PIPELINE_MODEL_PRICE_OUT: ${{ vars.NIM_PIPELINE_PRICE_OUT || '0' }}
+      PIPELINE_FALLBACK_MODEL_PRICE_IN: ${{ vars.NIM_PIPELINE_PRICE_IN || '0' }}
+      PIPELINE_FALLBACK_MODEL_PRICE_OUT: ${{ vars.NIM_PIPELINE_PRICE_OUT || '0' }}
       SPEND_CAP_PER_RUN_USD: "0.05"
       SPEND_CAP_GLOBAL_USD: "0.05"
     steps:
@@ -131,9 +131,15 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Run live smoke test
+        env:
+          FORENSICS_LIVE_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: |
           cp .env.example .env
           python -m pytest tests/test_live.py -m live -v -rs --tb=short
+          if ! compgen -G "$FORENSICS_LIVE_TRACE_DIR/*.json" > /dev/null; then
+            echo '::error::Live smoke did not produce a trace. Check the pytest result above.'
+            exit 1
+          fi
 
       - name: Upload live trace artifact
         if: ${{ !cancelled() && hashFiles('data/live-smoke/*.json') != '' }}

@@ -109,3 +109,9 @@
 - The local HTTP smoke processed the 15-document dataset, confirmed a diagnosis, and replayed its eval case.
 - The NVIDIA smoke now requires an official NVIDIA destination, a NVIDIA-prefixed credential, and positive pricing for both active pipeline roles. The current configuration could not complete a live NVIDIA run.
 - Deployments with separate app and worker processes need a shared revision volume and a shared spend ledger with advisory locking. An interrupted provider request can retain a reservation until reconciliation. An eval process that is killed before writing its final status can leave the run marked running.
+
+## NVIDIA free-endpoint smoke
+
+- [x] Allow the verified free model with explicit opt-in and preserve priced-run preflight.
+- [x] Bound requests and output tokens, then verify the safeguards offline.
+- [ ] Push and verify the live GitHub run and trace artifact.

@@ -19,15 +19,17 @@ What this proves that the mocked tests cannot:
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
 
+import httpx
 import pytest
 from dotenv import dotenv_values
 
 from forensics.analyzer_simple import analyze_trace
-from forensics.config import get_settings, reset_settings
+from forensics.config import ModelConfig, get_settings, reset_settings
 from forensics.llm import (
     NIM_DEFAULT_BASE_URL,
     QuotaExhaustedError,
@@ -45,6 +47,45 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 #: The obviously-fake key `tests/conftest.py` installs for offline tests.
 _FAKE_KEY_PREFIX = "nvapi-test"
 _SMOKE_MAX_SPEND_USD = 0.05
+_FREE_MODEL = "minimaxai/minimax-m3.1-flash"
+_MAX_REQUESTS = 6
+_MAX_OUTPUT_TOKENS = 4096
+_MAX_REQUEST_BYTES = 64 * 1024
+
+
+def _priced_or_free(models: tuple[ModelConfig, ModelConfig], *, allow_free: bool) -> bool:
+    return all(model.price_in_per_1m > 0 and model.price_out_per_1m > 0 for model in models) or (
+        allow_free
+        and all(
+            model.model_id == _FREE_MODEL and model.price_in_per_1m == model.price_out_per_1m == 0
+            for model in models
+        )
+    )
+
+
+class SmokeTransport(httpx.AsyncBaseTransport):
+    """Bound the real requests even when the provider has no dollar charge."""
+
+    def __init__(self, transport: httpx.AsyncBaseTransport) -> None:
+        self.transport = transport
+        self.request_count = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        endpoint = f"{NIM_DEFAULT_BASE_URL}/chat/completions"
+        if request.method != "POST" or str(request.url) != endpoint:
+            raise RuntimeError("unexpected NVIDIA smoke request destination")
+        body = await request.aread()
+        if len(body) > _MAX_REQUEST_BYTES or not (
+            0 < json.loads(body)["max_tokens"] <= _MAX_OUTPUT_TOKENS
+        ):
+            raise RuntimeError("NVIDIA smoke request exceeds its input or output limit")
+        if self.request_count >= _MAX_REQUESTS:
+            raise RuntimeError("NVIDIA smoke request budget exhausted")
+        self.request_count += 1
+        return await self.transport.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self.transport.aclose()
 
 
 def _real_api_key() -> str | None:
@@ -87,11 +128,12 @@ def real_nim_configuration(
     settings = get_settings()
     if settings.api_base_url.rstrip("/") != NIM_DEFAULT_BASE_URL:
         pytest.skip("the NVIDIA smoke requires the official NVIDIA NIM endpoint")
-    if not all(
-        model.price_in_per_1m > 0 and model.price_out_per_1m > 0
-        for model in (settings.pipeline_model, settings.pipeline_fallback_model)
-    ):
-        pytest.skip("configure positive NVIDIA input and output model rates for the smoke cap")
+    models = (settings.pipeline_model, settings.pipeline_fallback_model)
+    if not _priced_or_free(models, allow_free=os.environ.get("FORENSICS_LIVE_ALLOW_FREE") == "1"):
+        pytest.skip("configure both NVIDIA model rates or opt into the supported free endpoint")
+    for role, model in zip(("PIPELINE", "PIPELINE_FALLBACK"), models, strict=True):
+        max_tokens = min(model.max_tokens, _MAX_OUTPUT_TOKENS)
+        monkeypatch.setenv(f"{role}_MODEL_MAX_TOKENS", str(max_tokens))
     monkeypatch.setenv(
         "SPEND_CAP_PER_RUN_USD", str(min(settings.spend_cap_per_run_usd, _SMOKE_MAX_SPEND_USD))
     )
@@ -106,6 +148,10 @@ def real_nim_configuration(
 @pytest.mark.asyncio
 async def test_live_pipeline_run_is_grounded_and_diagnosable() -> None:
     """One document, end to end, against the real configured model."""
+    await _run_live_pipeline(SmokeTransport(httpx.AsyncHTTPTransport(trust_env=False)))
+
+
+async def _run_live_pipeline(transport: SmokeTransport) -> None:
     # Publish evidence only for this tracked synthetic fixture. DATASET_DIR can
     # point elsewhere at runtime and must not control the CI artifact input.
     doc_path = _REPO_ROOT / "dataset" / "documents" / "invoice_001.txt"
@@ -113,6 +159,8 @@ async def test_live_pipeline_run_is_grounded_and_diagnosable() -> None:
 
     try:
         async with using_llm_client() as client:
+            client.nim._transport = transport
+            client.nim.max_retries = 0
             pipeline = Pipeline(client=client)
             with trace_context(document_id="invoice_001") as ctx:
                 result = await pipeline.run(document, document_id="invoice_001")

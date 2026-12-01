@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from forensics.config import get_settings
-from forensics.llm import NIMClient
+from forensics.llm import NIM_DEFAULT_BASE_URL
 from tests import test_live as live_smoke
 
 
@@ -33,6 +33,7 @@ async def test_live_smoke_persists_a_redacted_and_priced_trace(
     monkeypatch.setenv("PII_REDACTION_ENABLED", "true")
     monkeypatch.setenv("PIPELINE_MODEL_PRICE_IN", "0.20")
     monkeypatch.setenv("PIPELINE_MODEL_PRICE_OUT", "0.80")
+    monkeypatch.setenv("PIPELINE_MODEL_MAX_TOKENS", "4096")
     monkeypatch.setenv("CHECK_PLUGINS", "")
     invoice_id = "INV-2024-001"
     email = "test-contact@example.com"
@@ -65,14 +66,9 @@ async def test_live_smoke_persists_a_redacted_and_priced_trace(
             },
         )
 
-    transport = httpx.MockTransport(respond)
-    original_init = NIMClient.__init__
-
-    def inject_transport(client: NIMClient, **kwargs: object) -> None:
-        original_init(client, **kwargs, transport=transport)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(NIMClient, "__init__", inject_transport)
-    await live_smoke.test_live_pipeline_run_is_grounded_and_diagnosable()
+    transport = live_smoke.SmokeTransport(httpx.MockTransport(respond))
+    await live_smoke._run_live_pipeline(transport)
+    assert transport.request_count == 3
 
     (artifact,) = Path(get_settings().traces_dir).glob("*.json")
     raw = artifact.read_text()
@@ -82,3 +78,35 @@ async def test_live_smoke_persists_a_redacted_and_priced_trace(
     assert trace["root_cause_step"] == "none"
     assert trace["total_tokens"] == 600
     assert trace["total_cost_usd"] == pytest.approx(0.0003)
+
+
+def test_only_supported_zero_price_models_can_opt_in_to_free_smoke() -> None:
+    model = get_settings().pipeline_model
+    free = model.model_copy(update={"model_id": live_smoke._FREE_MODEL})
+    partial = free.model_copy(update={"price_in_per_1m": 0.20})
+    paid = partial.model_copy(update={"price_out_per_1m": 0.80})
+    assert live_smoke._priced_or_free((free, free), allow_free=True)
+    assert live_smoke._priced_or_free((paid, paid), allow_free=False)
+    assert not live_smoke._priced_or_free((free, free), allow_free=False)
+    assert not live_smoke._priced_or_free((free, model), allow_free=True)
+    assert not live_smoke._priced_or_free((partial, free), allow_free=True)
+
+
+async def test_smoke_request_limits_stop_requests_before_sending() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200)
+
+    transport = live_smoke.SmokeTransport(httpx.MockTransport(respond))
+    url = f"{NIM_DEFAULT_BASE_URL}/chat/completions"
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(RuntimeError, match="destination"):
+            await client.post("https://example.com/v1/chat/completions", json={"max_tokens": 1})
+        with pytest.raises(RuntimeError, match="input or output limit"):
+            await client.post(url, json={"max_tokens": live_smoke._MAX_OUTPUT_TOKENS + 1})
+        with pytest.raises(RuntimeError, match="input or output limit"):
+            await client.post(url, json={"max_tokens": 1, "prompt": "x" * 65536})
+        assert transport.request_count == 0
+        for _ in range(live_smoke._MAX_REQUESTS):
+            assert (await client.post(url, json={"max_tokens": 1})).status_code == 200
+        with pytest.raises(RuntimeError, match="budget exhausted"):
+            await client.post(url, json={"max_tokens": 1})
