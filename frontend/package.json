@@ -6,7 +6,9 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:extension": "tsc -p tsconfig.extension.json && vite build --config vite.extension.config.ts",
+    "test:extension:e2e": "npm run build:extension && playwright test --config extension/playwright.config.ts"
   },
   "dependencies": {
     "lucide-react": "^1.16.0",
@@ -14,6 +16,7 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@testing-library/react": "^16.3.3",
     "@testing-library/user-event": "^14.6.8",
     "@types/jsdom": "^30.0.0",

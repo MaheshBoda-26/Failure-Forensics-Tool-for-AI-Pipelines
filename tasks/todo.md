@@ -155,3 +155,19 @@
 
 - The [implementation plan](../plan/chrome-extension.md) covers a local review panel, authenticated case storage, web history, and Chrome Web Store verification.
 - Reviewed Chrome and provider documentation, checked the current FastAPI and storage contracts, and validated the plan’s local source references. Desktop Chrome, manual paste, and local deterministic checks are the proposed v1 defaults.
+
+## Chrome extension build (phases 1–5)
+
+- [x] Build the Manifest V3 side panel and its separate Vite target.
+- [x] Implement the shared deterministic rule engine and its table-driven tests.
+- [x] Add tenant-scoped chat case storage, migrations, and the gated API.
+- [x] Add the workspace connection and explicit save flow.
+- [x] Add the Replies tab, case detail route, comparisons, and deletion.
+- [x] Add the extension CI job and the packaged-extension E2E run.
+
+### Build review
+
+- `make lint typecheck`, 748 offline Python tests, 133 frontend tests, the web build, the extension build, and 4 packaged-extension E2E tests passed.
+- A live authenticated FastAPI instance returned 200 for create and identical retry, 409 for changed content under one ID, 403 for a read-only write, 401 unauthenticated, and 404 with `CHAT_REVIEWS_ENABLED=false`.
+- With `PII_REDACTION_ENABLED=true` the stored row held no original address; indicators were recorded per field and per rule, and a redacted retry compared equal to the first write.
+- Remaining manual gates are listed in the [plan's build record](../plan/chrome-extension.md#build-record): the real toolbar gesture beside ChatGPT and Gemini, the cross-app save→reopen walkthrough, keyboard/viewport review, and store submission.

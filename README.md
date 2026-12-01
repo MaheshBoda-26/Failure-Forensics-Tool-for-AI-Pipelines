@@ -264,6 +264,43 @@ for this browser.
 
 ---
 
+## Browser extension
+
+`frontend/extension/` is a Manifest V3 side panel that checks a **chatbot reply
+you copied yourself** against expectations you state. It is not a trace of
+someone else's pipeline: the evidence is the prompt, the visible reply, and any
+reference you paste. Nothing is uploaded until you choose to save a reviewed
+case.
+
+```bash
+make extension            # build the unpacked panel into frontend/dist-extension
+```
+
+Load it with **chrome://extensions → Developer mode → Load unpacked →
+`frontend/dist-extension`**, then click the toolbar button to open the panel
+beside ChatGPT, Gemini, or any site with copyable text.
+
+| Step | What happens |
+|---|---|
+| Paste | Prompt and reply, plus an optional reference excerpt. **Load invoice example** works before you open a chatbot |
+| Declare | Up to ten rules: contains exact text, is valid JSON, or has a top-level JSON key |
+| Check | Findings are derived in the panel from the pasted text — no model call, no network request |
+| Compare | Paste a second reply against the same rules and see which checks changed |
+| Review | Record *mistaken*, *acceptable*, or *uncertain*, with a note |
+| Save | Optional: connect a private workspace (`AUTH_ENABLED=true` and `CHAT_REVIEWS_ENABLED=true`) and save the case; it appears under **Replies** in the web app |
+
+The panel asks Chrome for access to **one** workspace origin, from the Connect
+click, and keeps the key in `chrome.storage.session` (cleared when the browser
+closes). There are no content scripts, no page reading, and no `clipboardRead`:
+copy and paste is the user's own action. Drafts live in the panel's memory and
+are gone when it closes.
+
+A passing check means the reply met the rule you wrote. It does not mean the
+answer is correct, and it is never a root-cause diagnosis — that still requires
+a run this application performed.
+
+---
+
 ## HTTP API
 
 | Method | Path | Purpose |
@@ -284,8 +321,15 @@ for this browser.
 | `GET` | `/analytics` | Aggregated reliability snapshot |
 | `GET`, `POST` | `/analytics/benchmark` | Fault-injection scorecard across clean baselines |
 | `GET` | `/scheduler/status` | Schedule, next run, recent runs |
+| `PUT` | `/chat/cases/{case_id}` | Save a reviewed chatbot case (idempotent on the client ID; `409` on changed content) |
+| `GET` | `/chat/cases`, `/chat/cases/{id}` | List cases, or one case with its comparison attempts |
+| `PUT` | `/chat/cases/{id}/attempts/{attempt_id}` | Add a later reply checked against the case's rules |
+| `DELETE` | `/chat/cases/{id}` | Delete a case and its attempts |
 
 When `AUTH_ENABLED=true`, data routes require `Authorization: Bearer ffk_…`.
+The `/chat/*` routes additionally require `CHAT_REVIEWS_ENABLED=true`; without
+tenant isolation they answer `403`, because a saved case would be readable by
+every caller.
 
 ---
 
@@ -383,6 +427,7 @@ fails immediately instead of at the first request.
 | API Key Expiry | `AUTH_KEY_TTL_DAYS=90` | Keys auto-expire after configured days |
 | Key scopes | `auth create-key --scope read` | A key can be limited to reads; `write` implies read, `*` is everything |
 | PostgreSQL Backend | `DATABASE_URL=postgresql://...` (+ `pip install -e ".[postgres]"`) | Horizontal scaling with asyncpg |
+| Chat reviews | `CHAT_REVIEWS_ENABLED=true` (+ `AUTH_ENABLED=true`) | Serve the browser extension's case API, stored per tenant |
 
 All are off by default, so the base system needs no broker, collector, or
 scheduler service — only the model API.
@@ -419,6 +464,7 @@ make test                   # pytest only
 pytest tests/test_auth.py -v
 pytest -m live              # real NIM calls; uses hosted quota
 make test-postgres          # the PostgreSQL backend, against a live server
+make test-extension         # chat-review unit tests + packaged-extension E2E
 ```
 
 The PostgreSQL backend is exercised against a real database, not mocked:
@@ -446,6 +492,7 @@ Each feature spec ships with the test file that proves it:
 | 05 Custom check plugins | `tests/test_check_plugins.py` |
 | 06 Scheduled eval | `tests/test_scheduler.py` |
 | 07 Worker queue | `tests/test_queue.py` |
+| 08 Chat reviews | `tests/test_chat_reviews.py` (API), `frontend/src/lib/__tests__/chatReview.test.ts` (rule engine), `frontend/extension/e2e/panel.spec.ts` (packaged extension) |
 
 Storage backends: `test_storage_postgres.py` (live PostgreSQL),
 `test_schema_parity.py` (SQLite vs PostgreSQL DDL), `test_benchmark_scorecard.py`
@@ -495,8 +542,10 @@ the disk and env).
 
 ```
 src/forensics/          Python package (see the component table above)
-tests/                  626 hermetic tests
+tests/                  748 hermetic tests
 frontend/               React 19 + Vite + TypeScript explorer
+frontend/extension/     Manifest V3 side panel (manifest, service worker, panel)
+frontend/dist-extension unpacked extension, built by `make extension`
 dataset/
   documents/            15 synthetic documents, 3 per type
   labels.json           ground truth: type, should_fail, step, category

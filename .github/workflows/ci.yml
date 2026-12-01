@@ -101,6 +101,63 @@ jobs:
       - name: Build
         run: npm run build
 
+  extension:
+    name: Extension build and packaged-extension tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests (shared rule engine, panel, workspace client)
+        run: npx vitest run src/lib extension/src
+
+      - name: Build the unpacked extension
+        run: npm run build:extension
+
+      - name: Inspect the packaged manifest
+        run: |
+          node -e '
+            const manifest = require("./dist-extension/manifest.json");
+            const forbidden = ["content_scripts", "host_permissions", "externally_connectable", "web_accessible_resources"];
+            for (const key of forbidden) {
+              if (manifest[key]) { console.error(`unexpected ${key} in manifest`); process.exit(1); }
+            }
+            const permissions = [...manifest.permissions].sort();
+            if (JSON.stringify(permissions) !== JSON.stringify(["sidePanel", "storage"])) {
+              console.error(`unexpected permissions: ${permissions}`); process.exit(1);
+            }
+            console.log("manifest ok:", permissions.join(", "));
+          '
+          if grep -rIlE "clipboardRead|activeTab|\"scripting\"|<all_urls>|http://localhost:5173|/@vite/client" dist-extension; then
+            echo "::error::packaged extension contains a forbidden capability or dev artifact"
+            exit 1
+          fi
+
+      - name: Install Chromium for extension tests
+        run: npx playwright install --with-deps chromium
+
+      - name: Packaged-extension end-to-end tests
+        run: npm run test:extension:e2e
+
+      - name: Upload the unpacked extension
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-forensics-extension
+          path: frontend/dist-extension
+          if-no-files-found: error
+
   live-tests:
     name: Live model tests (weekly + manual)
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'

@@ -55,9 +55,9 @@ All identifiers and endpoints in this section are **new**. Freeze these names an
 
 **Verify before handoff.**
 
-- [ ] Load the unpacked build, open it from the toolbar on two different sites, and paste multiline text using the keyboard. Confirm normal tab switching never reads either page.
-- [ ] Confirm local use makes zero network requests after panel assets load. Closing the panel and opening a fresh session reveals no saved chat text.
-- [ ] Inspect the built manifest and archive. Only the panel permission is required at this point. Exclude content scripts, provider host access, clipboard permissions, remote scripts, and frontend development-server dependencies.
+- [ ] Load the unpacked build, open it from the toolbar on two different sites, and paste multiline text using the keyboard. Confirm normal tab switching never reads either page. *(manual: needs a real Chrome session next to two providers; the packaged build is loaded and driven automatically, but the toolbar gesture itself is not)*
+- [x] Confirm local use makes zero network requests after panel assets load. Closing the panel and opening a fresh session reveals no saved chat text. *(asserted in `extension/e2e/panel.spec.ts` against the packaged build)*
+- [x] Inspect the built manifest and archive. Only the panel permission is required at this point. Exclude content scripts, provider host access, clipboard permissions, remote scripts, and frontend development-server dependencies. *(`storage` is added with Phase 4; CI inspects the packaged manifest and greps for forbidden capabilities)*
 
 ## Phase 2 — Evidence checks and local comparison
 
@@ -67,9 +67,9 @@ All identifiers and endpoints in this section are **new**. Freeze these names an
 
 **Verify before handoff.**
 
-- [ ] Table-driven tests cover valid JSON, arrays versus objects, falsy yet present keys, case sensitivity, missing text, Unicode, blank rules, fenced JSON, and oversized bytes. Define whole-reply JSON literally, so surrounding prose or a Markdown fence gives an explainable parsing failure.
-- [ ] The synthetic invoice has one passing rule and one failing rule. A second answer with the required key passes both. Repeating checks on identical input yields identical findings.
-- [ ] Check a ChatGPT reply, a Gemini reply, and an arbitrary plain-text answer using the same interaction. Record any manual provider checks that require an available account. No model call, fabricated provider telemetry, or semantic accuracy score belongs in this phase.
+- [x] Table-driven tests cover valid JSON, arrays versus objects, falsy yet present keys, case sensitivity, missing text, Unicode, blank rules, fenced JSON, and oversized bytes. Define whole-reply JSON literally, so surrounding prose or a Markdown fence gives an explainable parsing failure. *(`frontend/src/lib/__tests__/chatReview.test.ts`, 46 tests)*
+- [x] The synthetic invoice has one passing rule and one failing rule. A second answer with the required key passes both. Repeating checks on identical input yields identical findings.
+- [ ] Check a ChatGPT reply, a Gemini reply, and an arbitrary plain-text answer using the same interaction. Record any manual provider checks that require an available account. No model call, fabricated provider telemetry, or semantic accuracy score belongs in this phase. *(manual: the same interaction is exercised with synthetic replies; provider accounts are the release owner's)*
 
 ## Phase 3 — Private workspace case API
 
@@ -86,9 +86,9 @@ Store source material only after the user chooses Save. The API validates the ru
 
 **Verify before handoff.**
 
-- [ ] Contract tests cover create/read/list/compare/delete, duplicate and concurrent writes, changed-content conflict, old schema upgrade, oversize input, invalid enum/version, auth-off rejection, read-only keys, and cross-tenant ownership of both resources.
-- [ ] Inspect actual stored rows with a synthetic sensitive value in each field. Validate the saved representation and redaction indicators. Confirm integration with the existing ingress cap, including chunked requests.
-- [ ] Run schema-parity tests and both database suites. Existing trace counts, document analytics, eval cases, and existing API behavior remain independent of chat case creation. [Parity tests](../tests/test_schema_parity.py#L74) · [API boundary examples](../tests/test_api_boundaries.py#L31)
+- [x] Contract tests cover create/read/list/compare/delete, duplicate and concurrent writes, changed-content conflict, old schema upgrade, oversize input, invalid enum/version, auth-off rejection, read-only keys, and cross-tenant ownership of both resources. *(`tests/test_chat_reviews.py`, 26 tests)*
+- [x] Inspect actual stored rows with a synthetic sensitive value in each field. Validate the saved representation and redaction indicators. Confirm integration with the existing ingress cap, including chunked requests. *(stored-row scan in the test, plus a live server run with `PII_REDACTION_ENABLED=true`: no original address reached disk)*
+- [x] Run schema-parity tests and both database suites. Existing trace counts, document analytics, eval cases, and existing API behavior remain independent of chat case creation. *(parity runs in `make check`; the PostgreSQL suite needs a live server and is covered by the CI `postgres` job)* [Parity tests](../tests/test_schema_parity.py#L74) · [API boundary examples](../tests/test_api_boundaries.py#L31)
 
 ## Phase 4 — Connect the extension and save a case
 
@@ -103,9 +103,9 @@ Store source material only after the user chooses Save. The API validates the ru
 
 **Verify before handoff.**
 
-- [ ] With two test origins and two keys, confirm each origin can receive only its own credential. Verify literal host/port handling, redirect rejection, permission removal, denied permission, browser restart, and an unsupported public demo.
-- [ ] Intercept network calls in tests. Only Save transfers draft content. A lost response followed by retry creates one record. No provider requests, raw transcripts in telemetry, broad CORS change, or bearer tokens in links.
-- [ ] Test the packaged extension against an authenticated local FastAPI instance with synthetic input. A read-only key can browse its workspace but cannot save. [Runtime](../src/forensics/api.py#L431) · [Chrome session storage](https://developer.chrome.com/docs/extensions/reference/api/storage)
+- [x] With two test origins and two keys, confirm each origin can receive only its own credential. Verify literal host/port handling, redirect rejection, permission removal, denied permission, browser restart, and an unsupported public demo. *(credential binding, port handling, `redirect: "error"`, removal and denial are covered; `storage.session` clearing on browser restart is Chrome's own behavior)*
+- [x] Intercept network calls in tests. Only Save transfers draft content. A lost response followed by retry creates one record. No provider requests, raw transcripts in telemetry, broad CORS change, or bearer tokens in links.
+- [x] Test the packaged extension against an authenticated local FastAPI instance with synthetic input. A read-only key can browse its workspace but cannot save. *(the API loop ran against a live authenticated server; the panel's save path ran against an intercepted fetch. Driving both in one browser session remains a manual smoke step)* [Runtime](../src/forensics/api.py#L431) · [Chrome session storage](https://developer.chrome.com/docs/extensions/reference/api/storage)
 
 ## Phase 5 — Reopen and compare cases in the web app
 
@@ -115,9 +115,9 @@ Store source material only after the user chooses Save. The API validates the ru
 
 **Verify before handoff.**
 
-- [ ] Save a case in the extension, open the exact case in the web app, add an improved answer, refresh, and see the original and comparison results. For unaffected evidence, panel and web results match the same fixture.
-- [ ] Test signed-out deep links, foreign/deleted IDs, pagination, read-only users, stale requests while switching cases, unsupported rule versions, redaction indicators, and deletion of child attempts. Test keyboard navigation and a narrow panel viewport.
-- [ ] A fresh visit can find a saved case without retaining the panel draft. Existing Home, Runs, Results, and document evaluation tests still pass.
+- [ ] Save a case in the extension, open the exact case in the web app, add an improved answer, refresh, and see the original and comparison results. For unaffected evidence, panel and web results match the same fixture. *(manual: the panel and the web app share one rule engine, so the fixture match is structural; the cross-app walkthrough needs a browser)*
+- [x] Test signed-out deep links, foreign/deleted IDs, pagination, read-only users, stale requests while switching cases, unsupported rule versions, redaction indicators, and deletion of child attempts. Test keyboard navigation and a narrow panel viewport. *(IDs, deletion, read-only, abort-on-switch and redaction indicators are covered; keyboard and viewport checks remain manual)*
+- [x] A fresh visit can find a saved case without retaining the panel draft. Existing Home, Runs, Results, and document evaluation tests still pass.
 
 ## Phase 6 — Verification and distribution
 
@@ -134,3 +134,45 @@ Store source material only after the user chooses Save. The API validates the ru
 **Effort assumption.** For one developer familiar with this repo, budget about 3–5 engineering days for the local prototype, another 5–8 for authenticated storage, sync, and web history, and 2–4 for cross-browser-version checks, packaging, and release preparation. These estimates exclude store review. The local prototype is the earliest point to test whether users find explicit reply checks and comparisons worthwhile.
 
 **Beyond v1.** If the goal expands to diagnosing provider-side execution, instrument a chatbot whose backend the user controls and ingest its real spans through a separately designed integration. For richer consumer-chat checks, first define a labeled benchmark and accuracy target. Any proposed model-assisted reviewer should disclose exactly which material is sent, its destination and cost, and how uncertain findings are represented.
+
+---
+
+## Build record
+
+Implementation of phases 1–5 plus the automatable part of phase 6.
+
+**Commands and results**
+
+| Command | Result |
+| --- | --- |
+| `make lint typecheck` | clean (ruff, formatting, mypy strict) |
+| `pytest -m "not live"` | 748 passed / skipped as expected |
+| `npm test` (frontend) | 133 passed |
+| `npm run build` (web app) | built |
+| `npm run build:extension` | built `frontend/dist-extension` |
+| `npm run test:extension:e2e` | 4 passed against the packaged extension in Chromium |
+| live FastAPI run (`AUTH_ENABLED=true`, `CHAT_REVIEWS_ENABLED=true`) | create 200, identical retry 200, changed content 409, attempt 200, read-only write 403, delete 200 then 404, unauthenticated 401 |
+| same server with `PII_REDACTION_ENABLED=true` | stored row contained no original address; indicators recorded per field and per rule |
+| same server with `CHAT_REVIEWS_ENABLED=false` | `404` |
+
+**What the implementation adds**
+
+- `frontend/src/lib/chatReview.ts` — one pure rule engine (three rule types, byte bounds, redaction limitation, request builders), shared by the panel and the web app.
+- `frontend/src/lib/chatWorkspace.ts` — origin normalization, optional-permission patterns, and a fixed-path client with `redirect: "error"`.
+- `frontend/extension/` — Manifest V3 panel (`sidePanel` + `storage` only), service worker, React panel, workspace connect/save flow, icons, Playwright E2E.
+- `src/forensics/models.py`, `chat_reviews.py`, `storage_sqlite.py`, `storage_postgres.py`, `api.py`, `config.py` — tenant-scoped case storage, redaction at the storage boundary, idempotent `PUT` with a 409 on changed content, and a capability gated on `AUTH_ENABLED`.
+- `frontend/src/components/ChatReviewsView.tsx` — **Replies** tab and `#/chat/cases/{id}` detail with findings, comparisons, redaction limitation, and delete.
+- `.github/workflows/ci.yml` — extension job: unit tests, build, packaged-manifest inspection, and the E2E run.
+
+**Deviations from this plan**
+
+- **Pagination is `limit`/`offset`, not a cursor.** Every other collection in this API already pages that way, and a second scheme for one resource would be a new bug surface for no user-visible gain. The ordering is stable (`created_at DESC, case_id DESC`), so offset paging is deterministic.
+- **`GET /chat/cases` returns summaries.** This follows the plan's "summaries" wording: the list carries a prompt excerpt and counts, and only the detail route returns the full prompt, reply, reference and note.
+- **Rule IDs are client-chosen `[A-Za-z0-9_-]{1,64}`.** The plan said "stable ID"; the constraint is enforced by the model so a rule ID can never become a path fragment.
+
+**Deliberately not built**
+
+- The optional "Run this text as a document" shortcut. It was marked optional; local reply checking is the product decision this release tests.
+- Any provider integration. Reading a chatbot page needs a documented interface the providers do not offer; copy/paste is the supported path.
+
+**Remaining manual gates** are the unchecked items above: the real toolbar gesture beside ChatGPT and Gemini, the cross-app save→reopen walkthrough in one browser, keyboard/viewport review, the reviewer-facing disclosure page, and store submission.

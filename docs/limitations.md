@@ -5,7 +5,7 @@ is a scope decision or a known gap with its impact and mitigation stated. Nothin
 here is presented as a bug.
 
 Last verified against the working tree with `make check` (ruff, mypy strict, and
-the test suite: 607 passing, 18 skipped, `-m "not live"`). The skipped tests are
+the test suite: 748 passing, 25 skipped, `-m "not live"`). The skipped tests are
 the live-PostgreSQL and PostgreSQL-operations tests, which run with
 `make test-postgres` and `make test-postgres-ops`; the always-on
 `tests/test_schema_parity.py` still compares the two schemas without a server.
@@ -509,6 +509,32 @@ transaction does not permanently wedge the pool. What remains unverified is
 failover and behaviour during a `pg_ctl` restart of a managed instance — those
 are out of scope for a single-service demo.
 
+## 19. A chat review is evidence, not a trace
+
+The browser extension checks a **reply the user copied** against rules the user
+declared. It cannot see the model, the system prompt, tool calls, routing, token
+counts, cost, timing, or the provider's failing stage — none of that is in a
+pasted reply. Only runs this application performed produce a four-stage trace
+with a root-cause step.
+
+**Impact**: "Passes" can be read as "the answer is correct". It means only that
+the reply met the stated rule. An unreferenced claim, a plausible-but-wrong
+number, and a confident hallucination all pass a rule that does not mention
+them.
+
+**Mitigation**: every finding is scoped to one rule and says so; the panel and
+the case page both state that a passing check does not make the answer correct;
+chat cases appear under **Replies**, never in **Runs**, and carry no stage spine
+or root-cause step. There is no model call anywhere in the check path, so a
+finding is reproducible from the stored text alone.
+
+Two related scope decisions: the extension never reads a provider page (copy and
+paste is the supported input, and the manifest requests no content script or
+`activeTab`), and saving requires `AUTH_ENABLED=true` plus
+`CHAT_REVIEWS_ENABLED=true`, because a case stored without tenant isolation would
+be readable by every caller. The routes answer `403` in that state rather than
+silently storing the case somewhere it cannot be protected.
+
 ## Summary
 
 | # | Limitation | Severity | Mitigation available today |
@@ -532,6 +558,7 @@ are out of scope for a single-service demo.
 | 16 | Live model calls not in CI | Medium | Weekly scheduled live smoke job (`cron "0 6 * * 1"` + `workflow_dispatch`), one document, spend caps, artifact + job summary |
 | 17 | No orchestrator or tenant fairness | Low | `QUEUE_MAX_INFLIGHT_PER_TENANT` coarse per-tenant cap; `QUEUE_DEAD_LETTER_ENABLED` dead-letter; `queue stats` + `GET /queue/stats` |
 | 18 | ~~PostgreSQL backend unexercised~~ — **RESOLVED** | ~~High~~ | 12 live-server tests + schema-parity test; `test_postgres_ops.py` covers pool sizing, connection kill, close idempotency, long-running transaction |
+| 19 | Chat reviews describe a reply, not a pipeline | Medium | Rule-scoped findings, a separate **Replies** surface with no root-cause step, and no model call in the check path. Saving needs auth + `CHAT_REVIEWS_ENABLED` |
 
 ---
 

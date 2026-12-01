@@ -1,4 +1,4 @@
-.PHONY: help install dev test lint fmt typecheck check baseline seed run-api run-ui run-web build-ui eval precommit clean test-postgres test-postgres-ops
+.PHONY: help install dev test lint fmt typecheck check baseline seed run-api run-ui run-web build-ui eval precommit clean test-postgres test-postgres-ops extension test-extension
 
 help:
 	@grep -E '^[a-z-]+:.*?##' $(MAKEFILE_LIST) | sed 's/:.*##/\t/' | column -t -s "$$(printf '\t')"
@@ -52,6 +52,13 @@ test-postgres: ## run the PostgreSQL backend tests (needs FORENSICS_TEST_POSTGRE
 		  echo "  export FORENSICS_TEST_POSTGRES_URL=postgresql://<user>:<password>@127.0.0.1:55432/forensics"; \
 		  exit 1; }
 	.venv/bin/pytest -m postgres
+
+extension: ## build the unpacked Chrome side panel into frontend/dist-extension
+	cd frontend && npm run build:extension
+
+test-extension: ## chat-review unit tests plus the packaged-extension end-to-end run
+	cd frontend && npx vitest run src/lib extension/src
+	cd frontend && npm run test:extension:e2e
 
 test-postgres-ops: ## run PostgreSQL operational tests (needs FORENSICS_TEST_POSTGRES_URL)
 	@test -n "$$FORENSICS_TEST_POSTGRES_URL" || \
