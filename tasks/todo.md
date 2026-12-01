@@ -171,3 +171,30 @@
 - A live authenticated FastAPI instance returned 200 for create and identical retry, 409 for changed content under one ID, 403 for a read-only write, 401 unauthenticated, and 404 with `CHAT_REVIEWS_ENABLED=false`.
 - With `PII_REDACTION_ENABLED=true` the stored row held no original address; indicators were recorded per field and per rule, and a redacted retry compared equal to the first write.
 - Remaining manual gates are listed in the [plan's build record](../plan/chrome-extension.md#build-record): the real toolbar gesture beside ChatGPT and Gemini, the cross-app save→reopen walkthrough, keyboard/viewport review, and store submission.
+
+## Source-backed reply verification research
+
+- [x] Research factuality evaluation, time-sensitive evidence, and source access.
+- [x] Map the verification workflow, evaluation gates, and phased rollout to the current app.
+- [x] Verify references and record the planning outcome.
+
+### Research review
+
+- Recorded the [source verification plan](../plan/source-backed-reply-verification.md), including source policies, six implementation phases, and release metrics.
+- Checked the worked release-date example against the publisher, tested the two public data interfaces, and verified the local implementation references.
+
+## Source-backed reply verification implementation
+
+- [x] Freeze the pilot request, report, and publisher evidence contract.
+- [x] Implement publisher connectors, claim selection, relevance, and verdicts.
+- [x] Integrate authenticated checks, evidence cards, rechecks, and JSON export.
+- [x] Run automated and packaged-extension checks and document release gates.
+- [ ] Add durable workspace report attachments and history with expiry and deletion.
+- [ ] Pilot licensed web discovery and citation assessment before widening coverage.
+- [ ] Run independent annotation, held-out evaluation, and the user trust study.
+
+### Implementation review
+
+- The pilot uses deterministic English claim and requirement patterns, direct publisher requests, UTF-16 spans, and explicit selection of up to five claims. It covers final CPython releases and preferred USGS magnitudes by event ID. Unsupported segments remain visible.
+- Live authenticated checks confirmed that the final Python 3.13.0 release date contradicts October 1, 2024 and that the USGS event fixture reports magnitude 7.4. The release example also flags the omitted latest-patch question.
+- Local checks stay offline. Source reports are transient, with earlier reports visible for the current draft and a JSON download. The licensed web beta, durable workspace history, and independent release evaluation remain open.

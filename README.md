@@ -269,8 +269,8 @@ for this browser.
 `frontend/extension/` is a Manifest V3 side panel that checks a **chatbot reply
 you copied yourself** against expectations you state. It is not a trace of
 someone else's pipeline: the evidence is the prompt, the visible reply, and any
-reference you paste. Nothing is uploaded until you choose to save a reviewed
-case.
+reference you paste. Rule checks run in the panel. Saving a case and checking
+claims against publishers are separate workspace actions.
 
 ```bash
 make extension            # build the unpacked panel into frontend/dist-extension
@@ -299,6 +299,28 @@ A passing check means the reply met the rule you wrote. It does not mean the
 answer is correct, and it is never a root-cause diagnosis — that still requires
 a run this application performed.
 
+
+### Check against sources
+
+Set `AUTH_ENABLED=true` and `SOURCE_CHECKS_ENABLED=true` on an authenticated
+workspace. Connect the extension with a key that has the write scope. Paste
+your prompt and reply, review the text going to the workspace, then select up
+to five claims under **Check against sources**. Open the linked evidence to
+inspect the publisher’s value and date. Question coverage describes the parts
+of the prompt recognized by the pilot.
+
+Try the prompt “When was Python 3.13.0 released, and what is the latest patch
+in that series?” with the reply “Python 3.13.0 was released October 1, 2024.”
+The publisher records October 7, and the reply omits the latest patch.
+
+The pilot checks explicit English claims about final CPython releases on
+Python.org and preferred USGS earthquake magnitudes by event ID. It uses
+deterministic patterns and sends normalized versions or event IDs to the
+publishers. It does not retain inputs or reports on the server. Earlier checks
+are visible while the draft remains open, and **Download report** exports the
+results as JSON. See the [execution plan](plan/source-backed-reply-verification.md)
+for release gates and broader coverage.
+
 ---
 
 ## HTTP API
@@ -306,6 +328,8 @@ a run this application performed.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Liveness |
+| `POST` | `/source-checks/preview` | Extract scoped claims and question requirements for review |
+| `POST` | `/source-checks` | Check selected claims against publisher records |
 | `GET` | `/runtime` | Runtime model, mode, and guard configuration for the UI header and sidebar |
 | `POST` | `/pipeline/run` | Run one document inline, or queue it when `QUEUE_ENABLED=true` (202 + `job_id`) |
 | `POST` | `/pipeline/run-demo` | Run and diagnose all 15 dataset documents |
