@@ -51,7 +51,7 @@ describe("normalizeWorkspaceOrigin", () => {
     ["not a url", "Enter a full URL"],
     ["ftp://example.com", "Use https://"],
     ["http://example.com", "Use https://"],
-    ["https://user:pass@example.com", "Remove the credentials"],  # pragma: allowlist secret
+    ["https://user:pass@example.com", "Remove the credentials"],  // pragma: allowlist secret
     ["https://example.com/?token=1", "Remove the query string"],
     ["https://example.com/#/chat", "Remove the query string"],
     ["https://example.com/workspace", "Use the workspace root"],
@@ -74,7 +74,7 @@ describe("workspace requests", () => {
   it("probes the fixed health route without a credential", async () => {
     const { fetchImpl, calls } = fakeFetch(() => json({ status: "ok" }));
 
-    await probeWorkspace({ origin, apiKey: "ffk_secret", fetchImpl });  # pragma: allowlist secret
+    await probeWorkspace({ origin, apiKey: "ffk_secret", fetchImpl });  // pragma: allowlist secret
 
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(`${origin}/health`);
@@ -94,10 +94,10 @@ describe("workspace requests", () => {
       json({ status: "ok", auth_enabled: true, chat_reviews_enabled: true }),
     );
 
-    await fetchRuntime({ origin, apiKey: "ffk_secret", fetchImpl });  # pragma: allowlist secret
+    await fetchRuntime({ origin, apiKey: "ffk_secret", fetchImpl });  // pragma: allowlist secret
 
     expect(calls[0].url).toBe(`${origin}/runtime`);
-    expect(new Headers(calls[0].init.headers).get("Authorization")).toBe("Bearer ffk_secret");  # pragma: allowlist secret
+    expect(new Headers(calls[0].init.headers).get("Authorization")).toBe("Bearer ffk_secret");  // pragma: allowlist secret
     expect(calls[0].init.redirect).toBe("error");
   });
 
@@ -130,7 +130,7 @@ describe("workspace requests", () => {
   it("explains a rejected key", async () => {
     const { fetchImpl } = fakeFetch(() => json({ detail: "nope" }, 401));
 
-    await expect(getChatCase({ origin, apiKey: "bad", fetchImpl }, "case-1")).rejects.toThrow(  # pragma: allowlist secret
+    await expect(getChatCase({ origin, apiKey: "bad", fetchImpl }, "case-1")).rejects.toThrow(  // pragma: allowlist secret
       "rejected this key",
     );
   });
