@@ -144,3 +144,14 @@
 - Traced the document-to-diagnosis and confirmation-to-eval flows. The current entry points are FastAPI, the React explorer, and the Typer CLI. The original OpenRouter and Streamlit architecture descriptions are historical.
 - Verified 15 default documents with five seeded failures, 150 larger-corpus documents with 42 seeded failures, and five recorded live traces. In isolated storage the offline demo localized all five seeded failures.
 - Ruff, formatting, strict mypy, 697 offline Python tests, and 44 frontend tests passed. The Python run excluded live NVIDIA and PostgreSQL integration tests. Hosted deployment status was not rechecked.
+
+## Chrome extension implementation plan
+
+- [x] Verify browser APIs, provider workflows, and existing application contracts.
+- [x] Write a phased extension plan with scope, data model, references, and tests.
+- [x] Check the plan against the repository and document its assumptions.
+
+### Extension plan review
+
+- The [implementation plan](../plan/chrome-extension.md) covers a local review panel, authenticated case storage, web history, and Chrome Web Store verification.
+- Reviewed Chrome and provider documentation, checked the current FastAPI and storage contracts, and validated the plan’s local source references. Desktop Chrome, manual paste, and local deterministic checks are the proposed v1 defaults.
