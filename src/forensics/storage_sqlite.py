@@ -6,6 +6,7 @@ eval cases, and eval runs. Owns atomic writes and the consistency story between
 file and index.
 """
 
+import json
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -16,6 +17,8 @@ from typing import Any
 from forensics.migrations import migrate
 from forensics.models import (
     APIKey,
+    ChatAttempt,
+    ChatCase,
     Diagnosis,
     EvalCase,
     EvalResult,
@@ -250,6 +253,59 @@ class Storage(StorageBase):
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_prompt_templates_name ON prompt_templates(name)"
+            )
+
+            # Chat reviews (browser extension). User-supplied evidence, so the
+            # tenant is part of the key: two workspaces may legitimately hold
+            # the same client-generated case ID without colliding.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_cases (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    case_id TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1,
+                    rule_engine_version INTEGER NOT NULL DEFAULT 1,
+                    source TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    reply TEXT NOT NULL,
+                    reference TEXT,
+                    rules TEXT NOT NULL,
+                    disposition TEXT NOT NULL,
+                    note TEXT,
+                    redactions TEXT NOT NULL DEFAULT '[]',
+                    fingerprint TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, case_id),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_attempts (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    attempt_id TEXT NOT NULL,
+                    case_id TEXT NOT NULL,
+                    reply TEXT NOT NULL,
+                    prompt TEXT,
+                    same_prompt INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL,
+                    redactions TEXT NOT NULL DEFAULT '[]',
+                    fingerprint TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, attempt_id),
+                    FOREIGN KEY (tenant_id, case_id)
+                        REFERENCES chat_cases(tenant_id, case_id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_cases_tenant_created "
+                "ON chat_cases(tenant_id, created_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_attempts_case "
+                "ON chat_attempts(tenant_id, case_id, created_at)"
             )
 
             conn.commit()
@@ -1120,3 +1176,201 @@ class Storage(StorageBase):
                 (revoked_at.isoformat(), key_id),
             )
             return cursor.rowcount > 0
+
+    # --- Chat review operations ---
+
+    @staticmethod
+    def _load_chat_case_row(row: Any, cols: list[str]) -> ChatCase:
+        data = dict(zip(cols, row, strict=False))
+        data.pop("fingerprint", None)
+        data["rules"] = json.loads(data["rules"])
+        data["redactions"] = json.loads(data["redactions"])
+        return ChatCase.model_validate(data)
+
+    @staticmethod
+    def _load_chat_attempt_row(row: Any, cols: list[str]) -> ChatAttempt:
+        data = dict(zip(cols, row, strict=False))
+        data.pop("fingerprint", None)
+        data["redactions"] = json.loads(data["redactions"])
+        data["same_prompt"] = bool(data["same_prompt"])
+        return ChatAttempt.model_validate(data)
+
+    def create_chat_case(self, case: ChatCase) -> ChatCase:
+        """Store a reviewed case, or return the identical one already stored.
+
+        Content is redacted here, at the storage boundary, so a case can never
+        reach the table in plaintext just because a caller forgot to scrub it.
+        The fingerprint is taken *after* redaction, which is what makes a retry
+        of the same request compare equal.
+        """
+        from forensics.chat_reviews import (
+            ChatCaseConflictError,
+            chat_case_fingerprint,
+            redact_chat_case,
+        )
+
+        saved = redact_chat_case(case)
+        fingerprint = chat_case_fingerprint(saved)
+        with self._conn() as conn:
+            existing = conn.execute(
+                "SELECT fingerprint FROM chat_cases WHERE tenant_id = ? AND case_id = ?",
+                (saved.tenant_id, saved.case_id),
+            ).fetchone()
+            if existing is not None:
+                if existing[0] == fingerprint:
+                    stored = self.get_chat_case(saved.case_id, saved.tenant_id)
+                    if stored is not None:
+                        return stored
+                raise ChatCaseConflictError(
+                    f"chat case {saved.case_id!r} already exists with different content"
+                )
+            conn.execute(
+                """
+                INSERT INTO chat_cases
+                (tenant_id, case_id, schema_version, rule_engine_version, source,
+                 prompt, reply, reference, rules, disposition, note, redactions,
+                 fingerprint, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    saved.tenant_id,
+                    saved.case_id,
+                    saved.schema_version,
+                    saved.rule_engine_version,
+                    saved.source.value,
+                    saved.prompt,
+                    saved.reply,
+                    saved.reference,
+                    json.dumps([rule.model_dump(mode="json") for rule in saved.rules]),
+                    saved.disposition.value,
+                    saved.note,
+                    json.dumps([item.model_dump(mode="json") for item in saved.redactions]),
+                    fingerprint,
+                    saved.created_at.isoformat(),
+                ),
+            )
+        return saved
+
+    def get_chat_case(self, case_id: str, tenant_id: str | None = None) -> ChatCase | None:
+        sql = "SELECT * FROM chat_cases WHERE case_id = ?"
+        params: list[Any] = [case_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        with self._conn() as conn:
+            cursor = conn.execute(sql, params)
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return self._load_chat_case_row(row, [d[0] for d in cursor.description])
+
+    def list_chat_cases(
+        self, limit: int = 50, offset: int = 0, tenant_id: str | None = None
+    ) -> list[ChatCase]:
+        sql = "SELECT * FROM chat_cases"
+        params: list[Any] = []
+        if tenant_id is not None:
+            sql += " WHERE tenant_id = ?"
+            params.append(tenant_id)
+        sql += " ORDER BY created_at DESC, case_id DESC LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+        with self._conn() as conn:
+            cursor = conn.execute(sql, params)
+            rows = cursor.fetchall()
+            cols = [d[0] for d in cursor.description]
+            return [self._load_chat_case_row(row, cols) for row in rows]
+
+    def delete_chat_case(self, case_id: str, tenant_id: str | None = None) -> bool:
+        """Delete a case and its attempts in one transaction."""
+        sql = "DELETE FROM chat_cases WHERE case_id = ?"
+        params: list[Any] = [case_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        with self._conn() as conn:
+            # Explicit child delete keeps the behaviour identical on a database
+            # created before the ON DELETE CASCADE was declared.
+            attempt_sql = "DELETE FROM chat_attempts WHERE case_id = ?"
+            attempt_params: list[Any] = [case_id]
+            if tenant_id is not None:
+                attempt_sql += " AND tenant_id = ?"
+                attempt_params.append(tenant_id)
+            conn.execute(attempt_sql, attempt_params)
+            cursor = conn.execute(sql, params)
+            return cursor.rowcount > 0
+
+    def create_chat_attempt(self, attempt: ChatAttempt) -> ChatAttempt:
+        from forensics.chat_reviews import (
+            ChatCaseConflictError,
+            chat_attempt_fingerprint,
+            redact_chat_attempt,
+        )
+
+        saved = redact_chat_attempt(attempt)
+        fingerprint = chat_attempt_fingerprint(saved)
+        with self._conn() as conn:
+            parent = conn.execute(
+                "SELECT 1 FROM chat_cases WHERE tenant_id = ? AND case_id = ?",
+                (saved.tenant_id, saved.case_id),
+            ).fetchone()
+            if parent is None:
+                raise ChatCaseConflictError(f"chat case {saved.case_id!r} does not exist")
+            existing = conn.execute(
+                "SELECT fingerprint FROM chat_attempts WHERE tenant_id = ? AND attempt_id = ?",
+                (saved.tenant_id, saved.attempt_id),
+            ).fetchone()
+            if existing is not None:
+                if existing[0] == fingerprint:
+                    return self._get_chat_attempt(saved.attempt_id, saved.tenant_id) or saved
+                raise ChatCaseConflictError(
+                    f"chat attempt {saved.attempt_id!r} already exists with different content"
+                )
+            conn.execute(
+                """
+                INSERT INTO chat_attempts
+                (tenant_id, attempt_id, case_id, reply, prompt, same_prompt, source,
+                 redactions, fingerprint, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    saved.tenant_id,
+                    saved.attempt_id,
+                    saved.case_id,
+                    saved.reply,
+                    saved.prompt,
+                    1 if saved.same_prompt else 0,
+                    saved.source.value,
+                    json.dumps([item.model_dump(mode="json") for item in saved.redactions]),
+                    fingerprint,
+                    saved.created_at.isoformat(),
+                ),
+            )
+        return saved
+
+    def _get_chat_attempt(
+        self, attempt_id: str, tenant_id: str | None = None
+    ) -> ChatAttempt | None:
+        sql = "SELECT * FROM chat_attempts WHERE attempt_id = ?"
+        params: list[Any] = [attempt_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        with self._conn() as conn:
+            cursor = conn.execute(sql, params)
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return self._load_chat_attempt_row(row, [d[0] for d in cursor.description])
+
+    def list_chat_attempts(self, case_id: str, tenant_id: str | None = None) -> list[ChatAttempt]:
+        sql = "SELECT * FROM chat_attempts WHERE case_id = ?"
+        params: list[Any] = [case_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        sql += " ORDER BY created_at, attempt_id"
+        with self._conn() as conn:
+            cursor = conn.execute(sql, params)
+            rows = cursor.fetchall()
+            cols = [d[0] for d in cursor.description]
+            return [self._load_chat_attempt_row(row, cols) for row in rows]

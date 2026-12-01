@@ -19,6 +19,8 @@ import asyncpg
 
 from forensics.models import (
     APIKey,
+    ChatAttempt,
+    ChatCase,
     Diagnosis,
     EvalCase,
     EvalResult,
@@ -484,6 +486,58 @@ class PostgresStorage(StorageBase):
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_cases_unique
                 ON eval_cases(trace_id, failing_step, tenant_id)
                 """
+            )
+
+            # Chat reviews (browser extension). The tenant is part of the key so
+            # the same client-generated case ID can exist in two workspaces.
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_cases (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    case_id TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1,
+                    rule_engine_version INTEGER NOT NULL DEFAULT 1,
+                    source TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    reply TEXT NOT NULL,
+                    reference TEXT,
+                    rules JSONB NOT NULL,
+                    disposition TEXT NOT NULL,
+                    note TEXT,
+                    redactions JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    fingerprint TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (tenant_id, case_id),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id)
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_attempts (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    attempt_id TEXT NOT NULL,
+                    case_id TEXT NOT NULL,
+                    reply TEXT NOT NULL,
+                    prompt TEXT,
+                    same_prompt BOOLEAN NOT NULL DEFAULT FALSE,
+                    source TEXT NOT NULL,
+                    redactions JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    fingerprint TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (tenant_id, attempt_id),
+                    FOREIGN KEY (tenant_id, case_id)
+                        REFERENCES chat_cases(tenant_id, case_id) ON DELETE CASCADE
+                )
+                """
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_cases_tenant_created "
+                "ON chat_cases(tenant_id, created_at DESC)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_attempts_case "
+                "ON chat_attempts(tenant_id, case_id, created_at)"
             )
 
             # Widening migrations for databases created before the columns existed.
@@ -1499,6 +1553,187 @@ class PostgresStorage(StorageBase):
 
     def revoke_api_key(self, key_id: str, revoked_at: datetime) -> bool:
         return self._run_coro(self._async_revoke_api_key(key_id, revoked_at))
+
+    # --- Chat review operations ---
+
+    def create_chat_case(self, case: ChatCase) -> ChatCase:
+        return self._run_coro(self._async_create_chat_case(case))
+
+    def get_chat_case(self, case_id: str, tenant_id: str | None = None) -> ChatCase | None:
+        return self._run_coro(self._async_get_chat_case(case_id, tenant_id))
+
+    def list_chat_cases(
+        self, limit: int = 50, offset: int = 0, tenant_id: str | None = None
+    ) -> list[ChatCase]:
+        return self._run_coro(self._async_list_chat_cases(limit, offset, tenant_id))
+
+    def delete_chat_case(self, case_id: str, tenant_id: str | None = None) -> bool:
+        return self._run_coro(self._async_delete_chat_case(case_id, tenant_id))
+
+    def create_chat_attempt(self, attempt: ChatAttempt) -> ChatAttempt:
+        return self._run_coro(self._async_create_chat_attempt(attempt))
+
+    def list_chat_attempts(self, case_id: str, tenant_id: str | None = None) -> list[ChatAttempt]:
+        return self._run_coro(self._async_list_chat_attempts(case_id, tenant_id))
+
+    def _load_chat_case_row(self, row: asyncpg.Record) -> ChatCase:
+        data = dict(row)
+        data.pop("fingerprint", None)
+        data["rules"] = _json_value(data.get("rules"), [])
+        data["redactions"] = _json_value(data.get("redactions"), [])
+        return ChatCase.model_validate(data)
+
+    def _load_chat_attempt_row(self, row: asyncpg.Record) -> ChatAttempt:
+        data = dict(row)
+        data.pop("fingerprint", None)
+        data["redactions"] = _json_value(data.get("redactions"), [])
+        return ChatAttempt.model_validate(data)
+
+    async def _async_create_chat_case(self, case: ChatCase) -> ChatCase:
+        from forensics.chat_reviews import (
+            ChatCaseConflictError,
+            chat_case_fingerprint,
+            redact_chat_case,
+        )
+
+        saved = redact_chat_case(case)
+        fingerprint = chat_case_fingerprint(saved)
+        async with self._conn() as conn, conn.transaction():
+            existing = await conn.fetchrow(
+                "SELECT * FROM chat_cases WHERE tenant_id = $1 AND case_id = $2 FOR UPDATE",
+                saved.tenant_id,
+                saved.case_id,
+            )
+            if existing is not None:
+                if existing["fingerprint"] == fingerprint:
+                    return self._load_chat_case_row(existing)
+                raise ChatCaseConflictError(
+                    f"chat case {saved.case_id!r} already exists with different content"
+                )
+            await conn.execute(
+                """
+                INSERT INTO chat_cases
+                (tenant_id, case_id, schema_version, rule_engine_version, source,
+                 prompt, reply, reference, rules, disposition, note, redactions,
+                 fingerprint, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11,
+                        $12::jsonb, $13, $14)
+                """,
+                saved.tenant_id,
+                saved.case_id,
+                saved.schema_version,
+                saved.rule_engine_version,
+                saved.source.value,
+                saved.prompt,
+                saved.reply,
+                saved.reference,
+                json.dumps([rule.model_dump(mode="json") for rule in saved.rules]),
+                saved.disposition.value,
+                saved.note,
+                json.dumps([item.model_dump(mode="json") for item in saved.redactions]),
+                fingerprint,
+                saved.created_at,
+            )
+        return saved
+
+    async def _async_get_chat_case(
+        self, case_id: str, tenant_id: str | None = None
+    ) -> ChatCase | None:
+        sql = "SELECT * FROM chat_cases WHERE case_id = $1"
+        params: list[Any] = [case_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = $2"
+            params.append(tenant_id)
+        async with self._conn() as conn:
+            row = await conn.fetchrow(sql, *params)
+        return self._load_chat_case_row(row) if row else None
+
+    async def _async_list_chat_cases(
+        self, limit: int = 50, offset: int = 0, tenant_id: str | None = None
+    ) -> list[ChatCase]:
+        sql = "SELECT * FROM chat_cases"
+        params: list[Any] = []
+        if tenant_id is not None:
+            sql += " WHERE tenant_id = $1"
+            params.append(tenant_id)
+        sql += f" ORDER BY created_at DESC, case_id DESC LIMIT ${len(params) + 1}"
+        params.append(limit)
+        sql += f" OFFSET ${len(params) + 1}"
+        params.append(offset)
+        async with self._conn() as conn:
+            rows = await conn.fetch(sql, *params)
+        return [self._load_chat_case_row(row) for row in rows]
+
+    async def _async_delete_chat_case(self, case_id: str, tenant_id: str | None = None) -> bool:
+        scope = " AND tenant_id = $2" if tenant_id is not None else ""
+        params: list[Any] = [case_id] + ([tenant_id] if tenant_id is not None else [])
+        async with self._conn() as conn, conn.transaction():
+            await conn.execute(f"DELETE FROM chat_attempts WHERE case_id = $1{scope}", *params)
+            status = await conn.execute(
+                f"DELETE FROM chat_cases WHERE case_id = $1{scope}", *params
+            )
+        return str(status).endswith(" 1")
+
+    async def _async_create_chat_attempt(self, attempt: ChatAttempt) -> ChatAttempt:
+        from forensics.chat_reviews import (
+            ChatCaseConflictError,
+            chat_attempt_fingerprint,
+            redact_chat_attempt,
+        )
+
+        saved = redact_chat_attempt(attempt)
+        fingerprint = chat_attempt_fingerprint(saved)
+        async with self._conn() as conn, conn.transaction():
+            parent = await conn.fetchrow(
+                "SELECT 1 FROM chat_cases WHERE tenant_id = $1 AND case_id = $2",
+                saved.tenant_id,
+                saved.case_id,
+            )
+            if parent is None:
+                raise ChatCaseConflictError(f"chat case {saved.case_id!r} does not exist")
+            existing = await conn.fetchrow(
+                "SELECT * FROM chat_attempts WHERE tenant_id = $1 AND attempt_id = $2 FOR UPDATE",
+                saved.tenant_id,
+                saved.attempt_id,
+            )
+            if existing is not None:
+                if existing["fingerprint"] == fingerprint:
+                    return self._load_chat_attempt_row(existing)
+                raise ChatCaseConflictError(
+                    f"chat attempt {saved.attempt_id!r} already exists with different content"
+                )
+            await conn.execute(
+                """
+                INSERT INTO chat_attempts
+                (tenant_id, attempt_id, case_id, reply, prompt, same_prompt, source,
+                 redactions, fingerprint, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)
+                """,
+                saved.tenant_id,
+                saved.attempt_id,
+                saved.case_id,
+                saved.reply,
+                saved.prompt,
+                saved.same_prompt,
+                saved.source.value,
+                json.dumps([item.model_dump(mode="json") for item in saved.redactions]),
+                fingerprint,
+                saved.created_at,
+            )
+        return saved
+
+    async def _async_list_chat_attempts(
+        self, case_id: str, tenant_id: str | None = None
+    ) -> list[ChatAttempt]:
+        sql = "SELECT * FROM chat_attempts WHERE case_id = $1"
+        params: list[Any] = [case_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = $2"
+            params.append(tenant_id)
+        sql += " ORDER BY created_at, attempt_id"
+        async with self._conn() as conn:
+            rows = await conn.fetch(sql, *params)
+        return [self._load_chat_attempt_row(row) for row in rows]
 
 
 __all__ = ["PostgresStorage"]

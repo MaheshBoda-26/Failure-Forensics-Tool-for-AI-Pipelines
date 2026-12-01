@@ -23,6 +23,8 @@ TENANT_SCOPED_TABLES: tuple[str, ...] = (
     "eval_cases",
     "eval_runs",
     "eval_results",
+    "chat_cases",
+    "chat_attempts",
 )
 
 _DEFAULT_TENANT = "default"

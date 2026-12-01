@@ -9,6 +9,8 @@ from pathlib import Path
 
 from forensics.models import (
     APIKey,
+    ChatAttempt,
+    ChatCase,
     Diagnosis,
     EvalCase,
     EvalResult,
@@ -281,6 +283,50 @@ class StorageBase(ABC):
     @abstractmethod
     def revoke_api_key(self, key_id: str, revoked_at: datetime) -> bool:
         """Revoke a key. False when it does not exist or was already revoked."""
+        ...
+
+    # --- Chat review operations ---
+    #
+    # A chat case is user-supplied evidence, not an instrumented trace: the
+    # four-stage pipeline never ran it. Both backends therefore own only
+    # storage here, and the deterministic findings are derived by the shared
+    # TypeScript checker in the clients.
+    #
+    # `create_*` is idempotent on the client-generated ID: a retried PUT with
+    # identical content returns the stored record, while a different payload
+    # under the same ID raises `ChatCaseConflictError` rather than silently
+    # overwriting evidence a reviewer already saved.
+
+    @abstractmethod
+    def create_chat_case(self, case: ChatCase) -> ChatCase:
+        """Store a reviewed case, or return the identical one already stored."""
+        ...
+
+    @abstractmethod
+    def get_chat_case(self, case_id: str, tenant_id: str | None = None) -> ChatCase | None:
+        """Fetch one case. A foreign tenant's case is indistinguishable from absent."""
+        ...
+
+    @abstractmethod
+    def list_chat_cases(
+        self, limit: int = 50, offset: int = 0, tenant_id: str | None = None
+    ) -> list[ChatCase]:
+        """List cases newest first."""
+        ...
+
+    @abstractmethod
+    def delete_chat_case(self, case_id: str, tenant_id: str | None = None) -> bool:
+        """Delete a case and its attempts. False when it does not exist."""
+        ...
+
+    @abstractmethod
+    def create_chat_attempt(self, attempt: ChatAttempt) -> ChatAttempt:
+        """Store a comparison attempt for an existing case."""
+        ...
+
+    @abstractmethod
+    def list_chat_attempts(self, case_id: str, tenant_id: str | None = None) -> list[ChatAttempt]:
+        """List a case's attempts, oldest first."""
         ...
 
 

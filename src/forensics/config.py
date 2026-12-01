@@ -262,6 +262,16 @@ class Settings(BaseSettings):
         ),
     )
 
+    # --- Chat reviews (browser extension) ---
+    chat_reviews_enabled: bool = Field(
+        default=False,
+        description=(
+            "Serve the chat review case API (CHAT_REVIEWS_ENABLED). Effective only "
+            "on an authenticated deployment: without tenant isolation a saved case "
+            "would be readable by every caller."
+        ),
+    )
+
     # --- Auth / multi-tenancy (spec 04) ---
     auth_enabled: bool = Field(
         default=False,
@@ -866,6 +876,17 @@ def validate_startup() -> None:
     origins = [origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()]
     if "*" in origins:
         raise ValueError("CORS_ORIGINS must list explicit origins; '*' is not allowed")
+
+    # `CHAT_REVIEWS_ENABLED` on an unauthenticated deployment is inert by design
+    # (the routes answer 403), but an operator who set it deserves to know it is
+    # doing nothing rather than discovering it from a 403 in the extension.
+    if settings.chat_reviews_enabled and not settings.auth_enabled:
+        warnings.warn(
+            "CHAT_REVIEWS_ENABLED is set but AUTH_ENABLED=false: the chat review "
+            "routes stay disabled until tenant isolation is on.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     # An invalid cron expression used to pass `validate-config` and only crash
     # the API in `_lifespan`, where the failure surfaces as a dead server.

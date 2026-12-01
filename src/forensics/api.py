@@ -15,12 +15,14 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import Path as PathParam
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from forensics.analyzer_simple import analyze_trace
 from forensics.auth import AuthManager
+from forensics.chat_reviews import ChatCaseConflictError
 from forensics.config import get_settings, validate_startup
 from forensics.documents import (
     DOC_ID_REGEX,
@@ -30,9 +32,16 @@ from forensics.documents import (
 )
 from forensics.ingress import RequestLimitsMiddleware
 from forensics.models import (
+    CHAT_ID_REGEX,
     DEFAULT_TENANT_ID,
     AnalyticsSnapshot,
     APIKey,
+    ChatAttempt,
+    ChatAttemptRequest,
+    ChatCase,
+    ChatCaseDetail,
+    ChatCaseRequest,
+    ChatCaseSummary,
     Diagnosis,
     DocumentType,
     EvalCase,
@@ -455,6 +464,7 @@ def runtime_status(
             "global": settings.spend_cap_global_usd,
         },
         "check_plugins_count": len(plugins),
+        "chat_reviews_enabled": chat_reviews_capability(),
         "pipeline_version": settings.pipeline_version,
     }
 
@@ -1245,6 +1255,127 @@ def get_analytics(tenant_id: str | None = None) -> AnalyticsSnapshot:
         failure_correlation=correlation_list,
         cost_trend=cost_trend,
     )
+
+
+# --- Chat reviews (browser extension) ---
+#
+# A chat review is evidence the user brought in: a prompt and a reply copied
+# out of somebody else's chatbot. These routes store it; the deterministic
+# findings are derived by the shared checker in the clients, because the rule
+# semantics have to match exactly between the panel and the web app.
+#
+# The capability is gated on *two* switches. `CHAT_REVIEWS_ENABLED` alone is not
+# enough: on a deployment without tenant isolation every caller would read every
+# saved case, so the feature is only served with auth on.
+
+
+def chat_reviews_capability() -> bool:
+    """Whether the chat review API is being served right now."""
+    settings = get_settings()
+    return bool(settings.chat_reviews_enabled and settings.auth_enabled)
+
+
+def _require_chat_reviews() -> None:
+    settings = get_settings()
+    if not settings.auth_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Chat reviews require AUTH_ENABLED=true: without tenant isolation a "
+                "saved case would be readable by every caller"
+            ),
+        )
+    if not settings.chat_reviews_enabled:
+        raise HTTPException(status_code=404, detail="Chat reviews are not enabled")
+
+
+@app.put("/chat/cases/{case_id}", response_model=ChatCase)
+def put_chat_case(
+    case_id: Annotated[str, PathParam(pattern=CHAT_ID_REGEX)],
+    body: ChatCaseRequest,
+    authorization: Annotated[str | None, Header()] = None,
+) -> ChatCase:
+    """Create a reviewed case, or return the identical one already stored.
+
+    `PUT` is idempotent on the client-generated ID: a retry after a lost
+    response returns the stored record (already redacted), and a different
+    payload under the same ID answers 409 rather than overwriting evidence.
+    """
+    _require_chat_reviews()
+    tenant = get_current_tenant(authorization, scope="write")
+    case = ChatCase(case_id=case_id, tenant_id=tenant.tenant_id, **body.model_dump())
+    try:
+        return get_storage().create_chat_case(case)
+    except ChatCaseConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/chat/cases", response_model=list[ChatCaseSummary])
+def list_chat_cases(
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    authorization: Annotated[str | None, Header()] = None,
+) -> list[ChatCaseSummary]:
+    _require_chat_reviews()
+    tenant = get_current_tenant(authorization, scope="read")
+    cases = get_storage().list_chat_cases(
+        limit=limit, offset=offset, tenant_id=tenant_scope(tenant)
+    )
+    return [ChatCaseSummary.from_case(case) for case in cases]
+
+
+@app.get("/chat/cases/{case_id}", response_model=ChatCaseDetail)
+def get_chat_case(
+    case_id: Annotated[str, PathParam(pattern=CHAT_ID_REGEX)],
+    authorization: Annotated[str | None, Header()] = None,
+) -> ChatCaseDetail:
+    _require_chat_reviews()
+    tenant = get_current_tenant(authorization, scope="read")
+    scope = tenant_scope(tenant)
+    case = get_storage().get_chat_case(case_id, scope)
+    if case is None:
+        # Unknown, deleted, and another tenant's case all answer the same way.
+        raise HTTPException(status_code=404, detail="Chat case not found")
+    attempts = get_storage().list_chat_attempts(case_id, scope)
+    return ChatCaseDetail(**case.model_dump(), attempts=attempts)
+
+
+@app.put("/chat/cases/{case_id}/attempts/{attempt_id}", response_model=ChatAttempt)
+def put_chat_attempt(
+    case_id: Annotated[str, PathParam(pattern=CHAT_ID_REGEX)],
+    attempt_id: Annotated[str, PathParam(pattern=CHAT_ID_REGEX)],
+    body: ChatAttemptRequest,
+    authorization: Annotated[str | None, Header()] = None,
+) -> ChatAttempt:
+    """Store a later reply compared against the case's existing rules."""
+    _require_chat_reviews()
+    tenant = get_current_tenant(authorization, scope="write")
+    scope = tenant_scope(tenant)
+    if get_storage().get_chat_case(case_id, scope) is None:
+        raise HTTPException(status_code=404, detail="Chat case not found")
+    attempt = ChatAttempt(
+        attempt_id=attempt_id,
+        case_id=case_id,
+        tenant_id=tenant.tenant_id,
+        **body.model_dump(),
+    )
+    try:
+        return get_storage().create_chat_attempt(attempt)
+    except ChatCaseConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.delete("/chat/cases/{case_id}")
+def delete_chat_case(
+    case_id: Annotated[str, PathParam(pattern=CHAT_ID_REGEX)],
+    authorization: Annotated[str | None, Header()] = None,
+) -> dict[str, bool]:
+    """Delete a case and its attempts. Repeats answer 404, like an unknown ID."""
+    _require_chat_reviews()
+    tenant = get_current_tenant(authorization, scope="write")
+    if not get_storage().delete_chat_case(case_id, tenant_scope(tenant)):
+        raise HTTPException(status_code=404, detail="Chat case not found")
+    return {"deleted": True}
 
 
 # Mount static files if frontend/dist exists

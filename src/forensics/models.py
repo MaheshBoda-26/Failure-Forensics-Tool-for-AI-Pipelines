@@ -2,10 +2,13 @@
 
 Covers Document, IntakeOutput, ExtractionOutput, ClassificationOutput,
 SummaryOutput, Span, Trace, StepScore, Diagnosis, Flag, EvalCase, EvalRun,
-EvalResult. Every record carries pipeline_version, prompt_version, and
-schema_version; Span and Diagnosis additionally carry model id and pinned
-vendor attribution, since the recorded provider field is part of a
-result's identity.
+EvalResult, plus the chat review records (ChatCase, ChatAttempt, ChatRule) that
+store a reply a user copied out of somebody else's chatbot. Every pipeline
+record carries pipeline_version, prompt_version, and schema_version; Span and
+Diagnosis additionally carry model id and pinned vendor attribution, since the
+recorded provider field is part of a result's identity. Chat review records
+carry the rule-engine version instead, because their findings are derived by
+the clients and never by this package.
 """
 
 import uuid
@@ -13,7 +16,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, computed_field, field_validator
+from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
 
 def _utc_now() -> datetime:
@@ -506,11 +509,276 @@ class APIKey(BaseModel):
         return scope in self.scopes
 
 
+# --- Chat review models (browser extension) ---
+#
+# A chat review is evidence a user *brought* to the tool: a prompt and a reply
+# copied out of somebody else's chatbot. Nothing here is instrumented, so the
+# deterministic checks describe the visible text only. The four-stage trace and
+# its root-cause analysis stay reserved for runs this application performed.
+
+#: Version of the stored chat case shape. A case records the version it was
+#: written with so a later release can refuse or reinterpret it explicitly.
+CHAT_REVIEW_SCHEMA_VERSION = 1
+
+#: Version of the rule semantics. Bumping it is how a future release changes
+#: what a rule means without silently reinterpreting cases already saved.
+CHAT_RULE_ENGINE_VERSION = 1
+
+#: 64 KiB of UTF-8 per pasted field, and ten rules per case. Both are enforced
+#: here (the API) and in the shared TypeScript checker (the panel), so a draft
+#: the panel accepts is never rejected by the server for size.
+CHAT_FIELD_MAX_BYTES = 64 * 1024
+CHAT_MAX_RULES = 10
+CHAT_NOTE_MAX_CHARS = 2_000
+#: Total UTF-8 payload for one case or attempt. A field bound alone would let a
+#: client send four maximal fields; this is the number the ingress guard and the
+#: panel both reason about.
+CHAT_REQUEST_MAX_BYTES = 256 * 1024
+CHAT_ID_REGEX = r"^[A-Za-z0-9_-]{1,64}$"
+
+
+class ChatRuleType(StrEnum):
+    """The three deterministic checks a v1 chat review can declare."""
+
+    REQUIRED_TEXT = "required_text"
+    VALID_JSON = "valid_json"
+    REQUIRED_JSON_KEY = "required_json_key"
+
+
+class ChatSource(StrEnum):
+    """Optional label for where a reply came from."""
+
+    CHATGPT = "chatgpt"
+    GEMINI = "gemini"
+    OTHER = "other"
+
+
+class ChatDisposition(StrEnum):
+    """A reviewer's own judgement, stored apart from the machine findings."""
+
+    MISTAKEN = "mistaken"
+    ACCEPTED = "accepted"
+    UNCERTAIN = "uncertain"
+
+
+def _check_utf8_bytes(field: str, value: str) -> str:
+    """Reject a field over the byte bound rather than the character bound.
+
+    `max_length` counts characters, so 64 KiB of four-byte characters would pass
+    a 65 536-character limit while occupying 256 KiB. The bound exists to keep
+    one case small, so it has to be measured the way it is stored.
+    """
+    if len(value.encode("utf-8")) > CHAT_FIELD_MAX_BYTES:
+        raise ValueError(f"{field} exceeds {CHAT_FIELD_MAX_BYTES} UTF-8 bytes")
+    return value
+
+
+class ChatRule(BaseModel):
+    """One expectation the user declared about a reply.
+
+    `required_text` and `required_json_key` need a non-empty value; `valid_json`
+    takes none. Rejecting a blank value at the boundary means the panel and the
+    server cannot disagree about whether a rule is checkable.
+    """
+
+    rule_id: str = Field(..., min_length=1, max_length=64, pattern=CHAT_ID_REGEX)
+    type: ChatRuleType
+    value: str = Field(default="", max_length=1_024)
+
+    @model_validator(mode="after")
+    def _value_matches_type(self) -> "ChatRule":
+        if self.type is ChatRuleType.VALID_JSON:
+            if self.value.strip():
+                raise ValueError("valid_json rules take no value")
+            return self
+        if not self.value.strip():
+            raise ValueError(f"{self.type.value} rules require a non-empty value")
+        return self
+
+
+class ChatRedaction(BaseModel):
+    """Which saved field the workspace's redaction policy changed.
+
+    Only the indicator is stored — never the original match. A client uses it to
+    keep an affected check unassessable instead of reporting a pass or a failure
+    the saved evidence can no longer support.
+    """
+
+    field: str = Field(..., min_length=1, max_length=128)
+    entity_types: list[str] = Field(default_factory=list)
+
+
+class ChatCaseRequest(BaseModel):
+    """Body for `PUT /chat/cases/{case_id}`.
+
+    Deliberately separate from `ChatCase`: the client supplies the evidence and
+    the rules, while the server owns the tenant, the creation time, and the
+    redaction indicators. `schema_version` and `rule_engine_version` are
+    required so an old client cannot write a case the current release would
+    misinterpret.
+    """
+
+    schema_version: int = CHAT_REVIEW_SCHEMA_VERSION
+    rule_engine_version: int = CHAT_RULE_ENGINE_VERSION
+    source: ChatSource
+    prompt: str = Field(..., min_length=1)
+    reply: str = Field(..., min_length=1)
+    reference: str | None = None
+    rules: list[ChatRule] = Field(default_factory=list, max_length=CHAT_MAX_RULES)
+    disposition: ChatDisposition
+    note: str | None = Field(default=None, max_length=CHAT_NOTE_MAX_CHARS)
+
+    @model_validator(mode="after")
+    def _supported_versions_and_bounds(self) -> "ChatCaseRequest":
+        if self.schema_version != CHAT_REVIEW_SCHEMA_VERSION:
+            raise ValueError(f"unsupported schema_version {self.schema_version}")
+        if self.rule_engine_version != CHAT_RULE_ENGINE_VERSION:
+            raise ValueError(f"unsupported rule_engine_version {self.rule_engine_version}")
+        _check_utf8_bytes("prompt", self.prompt)
+        _check_utf8_bytes("reply", self.reply)
+        if self.reference is not None:
+            _check_utf8_bytes("reference", self.reference)
+        seen: set[str] = set()
+        for rule in self.rules:
+            if rule.rule_id in seen:
+                raise ValueError(f"duplicate rule_id {rule.rule_id!r}")
+            seen.add(rule.rule_id)
+        total = sum(
+            len(part.encode("utf-8"))
+            for part in (
+                self.prompt,
+                self.reply,
+                self.reference or "",
+                self.note or "",
+                *(rule.value for rule in self.rules),
+            )
+        )
+        if total > CHAT_REQUEST_MAX_BYTES:
+            raise ValueError(f"case payload exceeds {CHAT_REQUEST_MAX_BYTES} UTF-8 bytes")
+        return self
+
+
+class ChatAttemptRequest(BaseModel):
+    """Body for `PUT /chat/cases/{case_id}/attempts/{attempt_id}`.
+
+    An attempt re-checks a later reply against the *case's* rules, so it carries
+    no rules of its own. `same_prompt` records whether the user reused the
+    original prompt; it is never inferred from the text.
+    """
+
+    reply: str = Field(..., min_length=1)
+    prompt: str | None = None
+    same_prompt: bool = False
+    source: ChatSource
+
+    @model_validator(mode="after")
+    def _bounds(self) -> "ChatAttemptRequest":
+        _check_utf8_bytes("reply", self.reply)
+        if self.prompt is not None:
+            _check_utf8_bytes("prompt", self.prompt)
+        total = len(self.reply.encode("utf-8")) + len((self.prompt or "").encode("utf-8"))
+        if total > CHAT_REQUEST_MAX_BYTES:
+            raise ValueError(f"attempt payload exceeds {CHAT_REQUEST_MAX_BYTES} UTF-8 bytes")
+        return self
+
+
+class ChatCase(TenantScoped):
+    """A reviewed chatbot exchange, as stored.
+
+    `redactions` and `created_at` are server-assigned; everything else came from
+    the client. The stored prompt, reply, reference, note and rule values have
+    already been through the workspace redaction policy.
+    """
+
+    case_id: str = Field(..., min_length=1, max_length=64, pattern=CHAT_ID_REGEX)
+    schema_version: int = CHAT_REVIEW_SCHEMA_VERSION
+    rule_engine_version: int = CHAT_RULE_ENGINE_VERSION
+    source: ChatSource
+    prompt: str
+    reply: str
+    reference: str | None = None
+    rules: list[ChatRule] = Field(default_factory=list)
+    disposition: ChatDisposition
+    note: str | None = None
+    redactions: list[ChatRedaction] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_utc_now)
+
+
+class ChatAttempt(TenantScoped):
+    """A later reply compared against an existing case's rules."""
+
+    attempt_id: str = Field(..., min_length=1, max_length=64, pattern=CHAT_ID_REGEX)
+    case_id: str = Field(..., min_length=1, max_length=64, pattern=CHAT_ID_REGEX)
+    reply: str
+    prompt: str | None = None
+    same_prompt: bool = False
+    source: ChatSource
+    redactions: list[ChatRedaction] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_utc_now)
+
+
+class ChatCaseDetail(ChatCase):
+    """A case plus its comparison attempts, for the detail route."""
+
+    attempts: list[ChatAttempt] = Field(default_factory=list)
+
+
+class ChatCaseSummary(BaseModel):
+    """List-row view of a case.
+
+    The list route returns summaries rather than whole cases: a workspace with
+    hundreds of saved reviews should not ship every full transcript to render
+    one line per row. The detail route carries the evidence.
+    """
+
+    case_id: str
+    tenant_id: str
+    source: ChatSource
+    disposition: ChatDisposition
+    prompt_excerpt: str
+    rule_count: int
+    redaction_count: int
+    created_at: datetime
+
+    @classmethod
+    def from_case(cls, case: ChatCase, excerpt_chars: int = 160) -> "ChatCaseSummary":
+        first_line = case.prompt.strip().splitlines()[0] if case.prompt.strip() else ""
+        excerpt = first_line[:excerpt_chars]
+        return cls(
+            case_id=case.case_id,
+            tenant_id=case.tenant_id,
+            source=case.source,
+            disposition=case.disposition,
+            prompt_excerpt=excerpt,
+            rule_count=len(case.rules),
+            redaction_count=len(case.redactions),
+            created_at=case.created_at,
+        )
+
+
 __all__ = [
     "API_KEY_SCOPES",
+    "CHAT_FIELD_MAX_BYTES",
+    "CHAT_ID_REGEX",
+    "CHAT_MAX_RULES",
+    "CHAT_NOTE_MAX_CHARS",
+    "CHAT_REQUEST_MAX_BYTES",
+    "CHAT_REVIEW_SCHEMA_VERSION",
+    "CHAT_RULE_ENGINE_VERSION",
     "DEFAULT_TENANT_ID",
     "APIKey",
     "AnalyticsSnapshot",
+    "ChatAttempt",
+    "ChatAttemptRequest",
+    "ChatCase",
+    "ChatCaseDetail",
+    "ChatCaseRequest",
+    "ChatCaseSummary",
+    "ChatDisposition",
+    "ChatRedaction",
+    "ChatRule",
+    "ChatRuleType",
+    "ChatSource",
     "ClassificationOutput",
     "Diagnosis",
     "Document",
