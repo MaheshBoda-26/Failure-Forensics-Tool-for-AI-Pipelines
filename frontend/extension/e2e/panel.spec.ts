@@ -104,3 +104,78 @@ test("reopening the panel starts from an empty draft", async () => {
   await expect(page.getByLabel("Prompt you sent")).toHaveValue("");
   await page.close();
 });
+
+test("packaged source check previews, links a contradiction, and keeps a prior check", async () => {
+  const page = await openPanel();
+  const origin = "http://127.0.0.1:8765";
+  const reply = "Python 3.13.0 was released October 1, 2024.";
+  const claim = { id: "claim-1", text: reply, start: 0, end: reply.length, kind: "python_release_date" };
+  const sourceUrl = "https://www.python.org/downloads/release/python-3130/";
+  const date = "2026-11-30T12:00:00Z";
+  let checks = 0;
+  const preview = {
+    claims: [claim],
+    relevance: {
+      verdict: "partially_answered",
+      requirements: [
+        { text: "Release date for Python 3.13.0", answer_span: reply },
+        { text: "Latest Python release in 3.13", answer_span: null },
+      ],
+    },
+    omitted_segments: 0,
+    original_citation_detected: false,
+  };
+  await page.route(`${origin}/**`, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    let json: unknown;
+    if (path === "/health") json = { status: "ok" };
+    if (path === "/runtime") json = { chat_reviews_enabled: true, source_checks_enabled: true };
+    if (path === "/source-checks/preview") {
+      expect(route.request().postDataJSON().reply).toEqual(reply);
+      json = preview;
+    }
+    if (path === "/source-checks") {
+      checks += 1;
+      expect(route.request().postDataJSON().selected_claim_ids).toEqual(["claim-1"]);
+      json = {
+        ...preview,
+        check_id: `check-${checks}`,
+        checked_at: date,
+        requested_as_of: date,
+        claims: [{
+          ...claim,
+          verdict: checks === 1 ? "contradicted" : "insufficient_evidence",
+          reason: checks === 1 ? "Publisher gives 2024-10-07." : "The publisher is unavailable.",
+          evidence_ids: checks === 1 ? ["e1"] : [],
+        }],
+        evidence: [{
+          id: "e1", url: sourceUrl, title: "Python 3.13.0", publisher: "Python Software Foundation",
+          locator: "Release date", value: "2024-10-07", source_date: "2024-10-07", retrieved_at: date,
+        }],
+      };
+    }
+    await route.fulfill({ json });
+  });
+
+  // Substitute only the permission prompt. Packaged UI and HTTP calls run normally.
+  await page.evaluate(() => { chrome.permissions.request = async () => true; });
+  await page.getByLabel("Workspace address").fill(origin);
+  await page.getByLabel("Workspace key").fill("ffk_fixture"); // pragma: allowlist secret
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await page.getByLabel("Prompt you sent").fill("When was Python 3.13.0 released, and what is its latest patch?");
+  await page.getByLabel("Reply you received").fill(reply);
+  await page.getByRole("button", { name: "Review what will be sent" }).click();
+  expect(checks).toBe(0);
+  await page.getByRole("button", { name: "Send to workspace and find claims" }).click();
+  await page.getByRole("button", { name: "Check selected claims", exact: true }).click();
+
+  await expect(page.getByText("Contradicted", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Python 3.13.0" })).toHaveAttribute("href", sourceUrl);
+  await expect(page.getByText(/Latest Python release in 3.13 · No matching answer found/)).toBeVisible();
+
+  await page.getByRole("button", { name: "Recheck selected claims" }).click();
+  await expect(page.getByText("Insufficient evidence", { exact: true })).toBeVisible();
+  await page.getByText(/Earlier check/).click();
+  await expect(page.getByText("Contradicted", { exact: true })).toBeVisible();
+  await page.close();
+});

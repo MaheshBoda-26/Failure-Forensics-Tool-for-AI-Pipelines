@@ -14,6 +14,7 @@ import {
   putChatCase,
   type RuntimeCapabilities,
 } from "../../src/lib/chatWorkspace";
+import { SourceCheckSection } from "./SourceCheckSection";
 import { hasOriginPermission, removeOriginPermission, requestOriginPermission } from "./permissions";
 import {
   clearCredential,
@@ -105,9 +106,9 @@ export function WorkspaceSection({ draft, canSave, attempts, onStartNewCase }: W
       }
       await probeWorkspace({ origin });
       const capabilities = await fetchRuntime({ origin, apiKey: keyInput.trim() });
-      if (!capabilities.chat_reviews_enabled) {
+      if (!capabilities.chat_reviews_enabled && !capabilities.source_checks_enabled) {
         setError(
-          "That workspace has chat reviews turned off (CHAT_REVIEWS_ENABLED). Local checks still work.",
+          "That workspace has chat reviews turned off, and source checks are unavailable. Local checks still work.",
         );
         return;
       }
@@ -233,7 +234,7 @@ export function WorkspaceSection({ draft, canSave, attempts, onStartNewCase }: W
               <button
                 type="button"
                 className="btn btn--sm"
-                disabled={!canSave || busy}
+                disabled={!canSave || busy || runtime?.chat_reviews_enabled !== true}
                 onClick={() => setConfirming(true)}
               >
                 Review and save
@@ -287,6 +288,13 @@ export function WorkspaceSection({ draft, canSave, attempts, onStartNewCase }: W
         <p className="notice notice--error" role="alert">
           {error}
         </p>
+      ) : null}
+      {connection && runtime?.source_checks_enabled ? (
+        <SourceCheckSection
+          key={JSON.stringify([connection.origin, draft.caseId, draft.prompt, draft.reply])}
+          connection={connection}
+          text={{ prompt: draft.prompt, reply: draft.reply }}
+        />
       ) : null}
     </section>
   );

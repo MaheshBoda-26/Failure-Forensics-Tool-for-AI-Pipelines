@@ -112,7 +112,7 @@ export function Panel() {
         <div>
           <h1>Reply check</h1>
           <p className="muted">
-            Paste a prompt and the reply you got. Checks run here, in this panel.
+            Paste a prompt and the reply you got. Rule checks run locally.
           </p>
         </div>
       </header>

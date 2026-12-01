@@ -411,3 +411,36 @@ summary:focus-visible {
   padding-left: 18px;
   font-size: 12px;
 }
+
+.source-claims {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.source-claims .choice {
+  display: flex;
+  margin-block: 0.5rem;
+}
+
+.source-claim {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.source-report,
+.source-evidence {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.source-evidence {
+  margin-block: 0.65rem;
+  padding-inline-start: 0.6rem;
+  border-inline-start: 2px solid currentColor;
+}
+
+.source-evidence p {
+  margin: 0;
+}

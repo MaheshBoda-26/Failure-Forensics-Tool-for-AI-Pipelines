@@ -80,6 +80,7 @@ export interface RuntimeCapabilities {
   status: string;
   auth_enabled: boolean;
   chat_reviews_enabled: boolean;
+  source_checks_enabled?: boolean;
   pii_redaction_enabled: boolean;
   dry_run: boolean;
   pipeline_version: string;
@@ -198,4 +199,71 @@ export function deleteChatCase(options: WorkspaceRequest, caseId: string): Promi
 /** The deep link the web app serves for a saved case. */
 export function chatCaseLink(origin: string, caseId: string): string {
   return `${origin}/#/chat/cases/${encodeURIComponent(caseId)}`;
+}
+
+export interface SourceClaim {
+  id: string;
+  text: string;
+  start: number;
+  end: number;
+  kind: string;
+}
+
+export interface SourcePreview {
+  claims: SourceClaim[];
+  relevance: {
+    verdict: string;
+    requirements: { text: string; answer_span: string | null }[];
+  };
+  omitted_segments: number;
+  original_citation_detected: boolean;
+}
+
+export interface SourceReport extends Omit<SourcePreview, "claims"> {
+  check_id: string;
+  policy_version: string;
+  checked_at: string;
+  requested_as_of: string;
+  original_answer_at: string | null;
+  claims: (SourceClaim & { verdict: string; reason: string; evidence_ids: string[] })[];
+  evidence: {
+    id: string;
+    url: string;
+    title: string;
+    publisher: string;
+    locator: string;
+    value: string;
+    source_date: string | null;
+    published_at: string | null;
+    effective_at: string | null;
+    retrieved_at: string;
+    revision: string | null;
+    measurement_type: string | null;
+  }[];
+}
+
+export interface SourceText {
+  prompt: string;
+  reply: string;
+}
+
+export function previewSourceCheck(options: WorkspaceRequest, body: SourceText) {
+  return requestJson<SourcePreview>(options, "/source-checks/preview", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function runSourceCheck(
+  options: WorkspaceRequest,
+  body: SourceText & {
+    requested_as_of?: string;
+    original_answer_at?: string;
+    selected_claim_ids: string[];
+  },
+) {
+  return requestJson<SourceReport>(options, "/source-checks", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 }
