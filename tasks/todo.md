@@ -131,3 +131,16 @@
 
 - All 44 frontend tests, the production build, and `git diff --check` passed.
 - Browser checks covered Home, Runs, How it ran, Results, and the document form at 375, 768, and 1440 pixels. The form opened by keyboard, kept focus inside, and returned focus when dismissed. No browser page errors, failed preview requests, or page-width overflow were observed.
+
+## Project onboarding
+
+- [x] Inventory tracked project files, docs, and datasets.
+- [x] Read the documentation and trace the backend, frontend, and test workflows.
+- [x] Verify the project map against current code and record the review.
+
+### Onboarding review
+
+- Inventoried 347 tracked files, including project documentation, source, tests, configuration, synthetic fixtures, recorded traces, and a browser snapshot. Ignored local credentials, generated data, caches, and installed dependencies.
+- Traced the document-to-diagnosis and confirmation-to-eval flows. The current entry points are FastAPI, the React explorer, and the Typer CLI. The original OpenRouter and Streamlit architecture descriptions are historical.
+- Verified 15 default documents with five seeded failures, 150 larger-corpus documents with 42 seeded failures, and five recorded live traces. In isolated storage the offline demo localized all five seeded failures.
+- Ruff, formatting, strict mypy, 697 offline Python tests, and 44 frontend tests passed. The Python run excluded live NVIDIA and PostgreSQL integration tests. Hosted deployment status was not rechecked.
