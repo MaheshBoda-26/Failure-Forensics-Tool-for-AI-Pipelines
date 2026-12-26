@@ -4,13 +4,17 @@ import {
   WorkspaceError,
   chatCaseLink,
   deleteChatCase,
+  deleteSourceCheck,
   fetchRuntime,
   getChatCase,
+  getSourceCheck,
   listChatCases,
+  listSourceChecks,
   normalizeWorkspaceOrigin,
   probeWorkspace,
   putChatAttempt,
   putChatCase,
+  saveSourceCheck,
   workspaceHostPattern,
 } from "../chatWorkspace";
 
@@ -153,5 +157,69 @@ describe("workspace requests", () => {
 
   it("builds the web-app deep link", () => {
     expect(chatCaseLink(origin, "case-1")).toBe(`${origin}/#/chat/cases/case-1`);
+  });
+
+  it("saves, lists, fetches, and deletes source-check reports", async () => {
+    const sampleReport = {
+      check_id: "chk/1",
+      policy_version: "pilot-1",
+      checked_at: "2026-12-26T10:00:00Z",
+      requested_as_of: "2026-12-26T10:00:00Z",
+      original_answer_at: null,
+      relevance: { verdict: "answered", requirements: [] },
+      claims: [],
+      evidence: [],
+      omitted_segments: 0,
+      original_citation_detected: false,
+    };
+    const { fetchImpl, calls } = fakeFetch((call) => {
+      if (call.init.method === "PUT") return json({ check_id: "chk/1", expires_at: null });
+      if (call.init.method === "DELETE") return json({ deleted: true });
+      return json([]);
+    });
+
+    await saveSourceCheck({ origin, apiKey: "k", fetchImpl }, sampleReport, "case-1");
+    await listSourceChecks(
+      { origin, apiKey: "k", fetchImpl },
+      { caseId: "case-1", limit: 10, offset: 5 },
+    );
+    await getSourceCheck({ origin, apiKey: "k", fetchImpl }, "chk/1");
+    await deleteSourceCheck({ origin, apiKey: "k", fetchImpl }, "chk/1");
+
+    expect(calls[0].url).toBe(`${origin}/source-checks/chk%2F1`);
+    expect(calls[0].init.method).toBe("PUT");
+    expect(calls[0].init.redirect).toBe("error");
+    expect(new Headers(calls[0].init.headers).get("Authorization")).toBe("Bearer k");
+    expect(JSON.parse(String(calls[0].init.body))).toMatchObject({
+      case_id: "case-1",
+      report: { check_id: "chk/1" },
+    });
+
+    expect(calls[1].url).toBe(`${origin}/source-checks?case_id=case-1&limit=10&offset=5`);
+    expect(calls[2].url).toBe(`${origin}/source-checks/chk%2F1`);
+    expect(calls[3].url).toBe(`${origin}/source-checks/chk%2F1`);
+    expect(calls[3].init.method).toBe("DELETE");
+  });
+
+  it("propagates 409 conflict when saving a changed source-check report", async () => {
+    const { fetchImpl } = fakeFetch(() =>
+      json({ detail: "source check already exists with different content" }, 409),
+    );
+    const report = {
+      check_id: "chk-1",
+      policy_version: "pilot-1",
+      checked_at: "2026-12-26T10:00:00Z",
+      requested_as_of: "2026-12-26T10:00:00Z",
+      original_answer_at: null,
+      relevance: { verdict: "answered", requirements: [] },
+      claims: [],
+      evidence: [],
+      omitted_segments: 0,
+      original_citation_detected: false,
+    };
+
+    await expect(saveSourceCheck({ origin, apiKey: "k", fetchImpl }, report)).rejects.toThrow(
+      "different content",
+    );
   });
 });
