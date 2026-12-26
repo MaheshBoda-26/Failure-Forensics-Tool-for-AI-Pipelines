@@ -267,3 +267,72 @@ export function runSourceCheck(
     body: JSON.stringify(body),
   });
 }
+
+export interface SourceCheckRecord {
+  check_id: string;
+  tenant_id: string;
+  case_id: string | null;
+  policy_version: string;
+  checked_at: string;
+  requested_as_of: string;
+  expires_at: string | null;
+  report_json: SourceReport;
+  redactions: { field: string; entity_types: string[] }[];
+  created_at: string;
+}
+
+export interface SourceCheckSummary {
+  check_id: string;
+  tenant_id: string;
+  case_id: string | null;
+  policy_version: string;
+  checked_at: string;
+  requested_as_of: string;
+  expires_at: string | null;
+  relevance_verdict: string;
+  claim_counts: Record<string, number>;
+  redaction_count: number;
+  created_at: string;
+}
+
+export function saveSourceCheck(
+  options: WorkspaceRequest,
+  report: SourceReport,
+  caseId?: string,
+) {
+  return requestJson<SourceCheckRecord>(
+    options,
+    `/source-checks/${encodeURIComponent(report.check_id)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ case_id: caseId ?? null, report }),
+    },
+  );
+}
+
+export function listSourceChecks(
+  options: WorkspaceRequest,
+  params?: { caseId?: string; limit?: number; offset?: number },
+) {
+  const query = new URLSearchParams();
+  if (params?.caseId) query.set("case_id", params.caseId);
+  if (params?.limit !== undefined) query.set("limit", String(params.limit));
+  if (params?.offset !== undefined) query.set("offset", String(params.offset));
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return requestJson<SourceCheckSummary[]>(options, `/source-checks${suffix}`);
+}
+
+export function getSourceCheck(options: WorkspaceRequest, checkId: string) {
+  return requestJson<SourceCheckRecord>(
+    options,
+    `/source-checks/${encodeURIComponent(checkId)}`,
+  );
+}
+
+export function deleteSourceCheck(options: WorkspaceRequest, checkId: string) {
+  return requestJson<{ deleted: boolean }>(
+    options,
+    `/source-checks/${encodeURIComponent(checkId)}`,
+    { method: "DELETE" },
+  );
+}

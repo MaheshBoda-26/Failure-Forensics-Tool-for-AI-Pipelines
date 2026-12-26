@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 
 import {
+  deleteSourceCheck,
   previewSourceCheck,
   runSourceCheck,
+  saveSourceCheck,
   type SourcePreview,
   type SourceReport,
   type SourceText,
@@ -60,7 +62,19 @@ function saveReport(report: SourceReport) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function Report({ report }: { report: SourceReport }) {
+function Report({
+  report,
+  savedExpiry,
+  busy,
+  onSave,
+  onDelete,
+}: {
+  report: SourceReport;
+  savedExpiry?: string | null;
+  busy: boolean;
+  onSave: (report: SourceReport) => void;
+  onDelete: (checkId: string) => void;
+}) {
   const byId = new Map(report.evidence.map((item) => [item.id, item]));
   const order = [...report.claims].sort(
     (a, b) => PRIORITY.indexOf(a.verdict) - PRIORITY.indexOf(b.verdict),
@@ -113,9 +127,35 @@ function Report({ report }: { report: SourceReport }) {
           })}
         </article>
       ))}
-      <button type="button" className="btn btn--ghost btn--sm" onClick={() => saveReport(report)}>
-        Download report
-      </button>
+      <div className="row">
+        <button type="button" className="btn btn--ghost btn--sm" onClick={() => saveReport(report)}>
+          Download report
+        </button>
+        {savedExpiry === undefined ? (
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
+            disabled={busy}
+            onClick={() => onSave(report)}
+          >
+            Save to workspace
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
+            disabled={busy}
+            onClick={() => onDelete(report.check_id)}
+          >
+            Delete saved report
+          </button>
+        )}
+      </div>
+      {savedExpiry !== undefined ? (
+        <p className="muted">
+          {savedExpiry ? `Saved in workspace until ${time(savedExpiry)}.` : "Saved in workspace."}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -126,16 +166,23 @@ export function SourceCheckSection({ connection, text }: { connection: Workspace
   const [asOf, setAsOf] = useState("");
   const [original, setOriginal] = useState("");
   const [reports, setReports] = useState<SourceReport[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [savedReports, setSavedReports] = useState<Record<string, string | null>>({});
+  const [busyLabel, setBusyLabel] = useState("");
+  const busy = Boolean(busyLabel);
   const [error, setError] = useState("");
   const [review, setReview] = useState(false);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
 
-  async function request<T>(send: (options: WorkspaceRequest) => Promise<T>, receive: (result: T) => void) {
+  async function request<T>(
+    label: string,
+    send: (options: WorkspaceRequest) => Promise<T>,
+    receive: (result: T) => void,
+  ) {
+    active.current?.abort();
     const controller = new AbortController();
     active.current = controller;
-    setBusy(true);
+    setBusyLabel(label);
     setError("");
     try {
       const result = await send({ ...connection, signal: controller.signal });
@@ -146,7 +193,7 @@ export function SourceCheckSection({ connection, text }: { connection: Workspace
           caught instanceof Error ? caught.message : "Source check failed.");
       }
     } finally {
-      if (!controller.signal.aborted) setBusy(false);
+      if (!controller.signal.aborted) setBusyLabel("");
     }
   }
 
@@ -201,7 +248,7 @@ export function SourceCheckSection({ connection, text }: { connection: Workspace
                   <input type="datetime-local" value={original} onChange={(event) => setOriginal(event.target.value)} />
                 </label>
                 <button type="button" className="btn btn--sm" disabled={busy || !selected.length}
-                  onClick={() => void request((options) => runSourceCheck(options, {
+                  onClick={() => void request("Checking…", (options) => runSourceCheck(options, {
                     ...text,
                     requested_as_of: localTimestamp(asOf),
                     original_answer_at: localTimestamp(original),
@@ -211,7 +258,7 @@ export function SourceCheckSection({ connection, text }: { connection: Workspace
                 </button>
               </> : (
                 <button type="button" className="btn btn--sm" disabled={busy}
-                  onClick={() => void request((options) => runSourceCheck(options, {
+                  onClick={() => void request("Checking…", (options) => runSourceCheck(options, {
                     ...text, selected_claim_ids: [],
                   }), (report) => setReports([report]))}>
                   Show coverage report
@@ -220,6 +267,7 @@ export function SourceCheckSection({ connection, text }: { connection: Workspace
             </>
           ) : (
             <button type="button" className="btn btn--sm" disabled={busy} onClick={() => void request(
+              "Finding claims…",
               (options) => previewSourceCheck(options, text),
               (result) => {
                 setPreview(result);
@@ -230,14 +278,43 @@ export function SourceCheckSection({ connection, text }: { connection: Workspace
           )}
         </div>
       )}
-      {busy ? <p role="status">Checking…</p> : null}
+      {busy ? <p role="status">{busyLabel}</p> : null}
       {error ? <p className="notice notice--error" role="alert">{error}</p> : null}
-      {reports.map((report, index) => index === 0 ? <Report key={report.check_id} report={report} /> : (
-        <details key={report.check_id}>
-          <summary>Earlier check · {time(report.checked_at)}</summary>
-          <Report report={report} />
-        </details>
-      ))}
+      {reports.map((report, index) => {
+        const savedExpiry = Object.prototype.hasOwnProperty.call(savedReports, report.check_id)
+          ? savedReports[report.check_id]
+          : undefined;
+        const view = (
+          <Report
+            report={report}
+            savedExpiry={savedExpiry}
+            busy={busy}
+            onSave={(target) => void request(
+              "Saving report…",
+              (options) => saveSourceCheck(options, target),
+              (record) => setSavedReports((prev) => ({
+                ...prev,
+                [record.check_id]: record.expires_at,
+              })),
+            )}
+            onDelete={(checkId) => void request(
+              "Deleting report…",
+              (options) => deleteSourceCheck(options, checkId),
+              () => setSavedReports((prev) => {
+                const next = { ...prev };
+                delete next[checkId];
+                return next;
+              }),
+            )}
+          />
+        );
+        return index === 0 ? <React.Fragment key={report.check_id}>{view}</React.Fragment> : (
+          <details key={report.check_id}>
+            <summary>Earlier check · {time(report.checked_at)}</summary>
+            {view}
+          </details>
+        );
+      })}
     </section>
   );
 }
