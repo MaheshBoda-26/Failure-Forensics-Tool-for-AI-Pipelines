@@ -195,8 +195,7 @@ $EDITOR .env                 # set NVIDIA_API_KEY + model slugs; for offline mod
 make check                   # ruff + mypy strict + pytest
 ```
 
-`make check` is green from a clean checkout: **626 tests**, no network, no API
-key required.
+`make check` is green from a clean checkout: **752 tests** (plus **133** frontend tests), no network, no API key required.
 
 ### Demo — no API key needed
 
@@ -330,7 +329,11 @@ for release gates and broader coverage.
 | `GET` | `/health` | Liveness |
 | `POST` | `/source-checks/preview` | Extract scoped claims and question requirements for review |
 | `POST` | `/source-checks` | Check selected claims against publisher records |
-| `GET` | `/runtime` | Runtime model, mode, and guard configuration for the UI header and sidebar |
+| `PUT` | `/source-checks/{check_id}` | Save or attach a source-check report (idempotent; `409` on changed content) |
+| `GET` | `/source-checks`, `/source-checks/{check_id}` | List or fetch non-expired saved source-check reports |
+| `DELETE` | `/source-checks/{check_id}` | Delete a saved source-check report |
+| `POST` | `/source-checks/purge-expired` | Explicitly purge expired source-check reports |
+| `GET` | `/runtime` | Runtime model, mode, and guard configuration (`prices_configured`, `spend_caps_usd`, `auth_enabled`, `tenant_isolation`, `chat_reviews_enabled`, `source_checks_enabled`) |
 | `POST` | `/pipeline/run` | Run one document inline, or queue it when `QUEUE_ENABLED=true` (202 + `job_id`) |
 | `POST` | `/pipeline/run-demo` | Run and diagnose all 15 dataset documents |
 | `GET` | `/traces?limit=` | List traces (newest first) |
@@ -382,6 +385,7 @@ Operational subcommands:
 
 ```bash
 forensics auth create-tenant --name "My Team"
+forensics auth list-tenants
 forensics auth create-key --tenant <id> --name ci    # key is printed once
 forensics auth create-key --tenant <id> --scope read  # read-only key
 forensics auth list-keys --tenant <id>
@@ -452,6 +456,7 @@ fails immediately instead of at the first request.
 | Key scopes | `auth create-key --scope read` | A key can be limited to reads; `write` implies read, `*` is everything |
 | PostgreSQL Backend | `DATABASE_URL=postgresql://...` (+ `pip install -e ".[postgres]"`) | Horizontal scaling with asyncpg |
 | Chat reviews | `CHAT_REVIEWS_ENABLED=true` (+ `AUTH_ENABLED=true`) | Serve the browser extension's case API, stored per tenant |
+| Source checks | `SOURCE_CHECKS_ENABLED=true` (+ `AUTH_ENABLED=true`) | Verify selected claims against official CPython/USGS publisher records |
 
 All are off by default, so the base system needs no broker, collector, or
 scheduler service — only the model API.
@@ -566,7 +571,7 @@ the disk and env).
 
 ```
 src/forensics/          Python package (see the component table above)
-tests/                  748 hermetic tests
+tests/                  752 hermetic tests
 frontend/               React 19 + Vite + TypeScript explorer
 frontend/extension/     Manifest V3 side panel (manifest, service worker, panel)
 frontend/dist-extension unpacked extension, built by `make extension`
@@ -607,7 +612,7 @@ gaps, all documented in [`docs/limitations.md`](docs/limitations.md):
 - Stalled jobs rely on worker heartbeats and periodic `forensics queue reaper` sweeps (`QUEUE_STALL_TIMEOUT`).
 - SQLite allows one writer at a time (WAL makes readers concurrent; use `DATABASE_URL` with PostgreSQL for multi-writer deployments).
 - Judge and propagation analysis are heuristics, not full dataflow analysis.
-- Prices default to `0.0` until real ones are configured, so cost reads zero.
+- Prices default to `0.0` until real ones are configured, so cost reads zero (`GET /runtime` reports `prices_configured: false`, the header shows a **Prices unset** chip, and `forensics validate-config --strict-prices` exits `2`).
 - Rate limiting (`RATE_LIMIT_ENABLED`), key expiry (`AUTH_KEY_TTL_DAYS` / `--ttl`), and scopes (`read`, `write`, `*`) are opt-in and disabled by default in local dev mode.
 - Live model behavior is not exercised in CI.
 - The default demo dataset is 20 documents (`dataset_large/` provides 150 synthetic documents for larger benchmarks).

@@ -5,7 +5,7 @@ is a scope decision or a known gap with its impact and mitigation stated. Nothin
 here is presented as a bug.
 
 Last verified against the working tree with `make check` (ruff, mypy strict, and
-the test suite: 748 passing, 25 skipped, `-m "not live"`). The skipped tests are
+the test suite: 752 passing, 25 skipped, `-m "not live"`). The skipped tests are
 the live-PostgreSQL and PostgreSQL-operations tests, which run with
 `make test-postgres` and `make test-postgres-ops`; the always-on
 `tests/test_schema_parity.py` still compares the two schemas without a server.
@@ -550,7 +550,7 @@ silently storing the case somewhere it cannot be protected.
 | 8 | ~~No pre-flight cost check~~ — **RESOLVED** | ~~Low~~ | Atomic spend reservation before each provider attempt |
 | 9 | Prompt templates not archived | Low | Templates archived in `prompt_templates` (one row per name/version); `Span.prompt_template` recorded; `GET /prompt-templates`, `forensics prompts list/show` |
 | 10 | Prices default to 0.0 | Medium | `prices_configured` announced at startup, `/runtime`, and `validate-config --strict-prices`; set real prices in `.env` |
-| 11 | Single-writer SQLite | Low | WAL + `busy_timeout`; `db_path` is substitutable |
+| 11 | Single-writer SQLite | Low | WAL + `busy_timeout`; `DATABASE_URL` switches to PostgreSQL for multi-writer deployments |
 | 12 | Propagation check is a heuristic | Low | Cascade suppression: earliest failing step is root cause, later `propagation` failures listed as downstream evidence; skipped (pass-with-note) when upstream has no salient terminology |
 | 13 | ~~Keys never expire, no scopes~~ — **RESOLVED** | ~~Medium~~ | `--ttl` + `AUTH_KEY_TTL_DAYS` for expiry; `--scope read` for a read-only key, enforced per route |
 | 14 | ~~No rate limiting~~ — **RESOLVED** | ~~Low~~ | Request body cap and client quotas before authentication, plus optional per-tenant quotas |

@@ -33,13 +33,13 @@
 - [x] Frontend tests (empty state, CSV serializer)
 
 ## Phase 7 — Documentation reconciliation & release (~2 h)
-- [ ] Update limitations.md (done for #4,#5,#7b,#9,#10,#11,#12,#16,#17,#18)
-- [ ] New ADRs (done: 0017-queue-fairness.md)
-- [ ] README.md: status, new env vars, new CLI commands, /runtime fields, "prices unset" note
-- [ ] interview-talking-points.md: refresh test count and add two new answers
-- [ ] PHASE-BF-SUMMARY.md: append "Phase G — remaining limitations" section
-- [ ] Version bumps if behavior changed (Phase 3 does)
-- [ ] Doc-consistency pass
+- [x] Update limitations.md (done for #4,#5,#7b,#9,#10,#11,#12,#16,#17,#18)
+- [x] New ADRs (done: 0017-queue-fairness.md, 0018–0020)
+- [x] README.md: status, new env vars, new CLI commands, /runtime fields, "prices unset" note
+- [x] interview-talking-points.md: refresh test count and add two new answers
+- [x] PHASE-BF-SUMMARY.md: append "Phase G — remaining limitations" section
+- [x] Version bumps if behavior changed (kept `0.1.0` — additive changes preserve fixture compatibility)
+- [x] Doc-consistency pass
 
 ## Render demo release
 
@@ -189,7 +189,7 @@
 - [x] Implement publisher connectors, claim selection, relevance, and verdicts.
 - [x] Integrate authenticated checks, evidence cards, rechecks, and JSON export.
 - [x] Run automated and packaged-extension checks and document release gates.
-- [ ] Add durable workspace report attachments and history with expiry and deletion.
+- [x] Add durable workspace report attachments and history with expiry and deletion.
 - [ ] Pilot licensed web discovery and citation assessment before widening coverage.
 - [ ] Run independent annotation, held-out evaluation, and the user trust study.
 

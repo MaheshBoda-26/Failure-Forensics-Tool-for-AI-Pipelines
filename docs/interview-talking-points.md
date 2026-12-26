@@ -95,11 +95,23 @@ We deliberately **do not** persist an unredacted second copy anywhere — that w
 
 ---
 
+## Q11: "How does the Chrome extension avoid pretending a copied reply is a pipeline trace?"
+
+**Answer:** By enforcing a strict **evidence boundary** (`docs/limitations.md` §19). A copied chatbot reply has no internal spans, system prompt, tool calls, token counts, or routing telemetry — so the Manifest V3 side panel (`frontend/extension/`) never fabricates a root-cause step. It runs a pure, zero-network TypeScript rule engine (`frontend/src/lib/chatReview.ts`) over three deterministic rule types (`required_text`, `valid_json`, `required_json_key`). Saved cases live in their own **Replies** tab (`#/chat/cases/{id}`), never in **Runs**, and require `AUTH_ENABLED=true` plus `CHAT_REVIEWS_ENABLED=true` so tenant isolation holds.
+
+---
+
+## Q12: "How does source-backed reply verification avoid hallucinating verdicts?"
+
+**Answer:** The pilot (`src/forensics/source_checks.py`, `src/forensics/source_publishers.py`) uses deterministic English patterns, UTF-16 spans for Python/TypeScript interoperability, and direct requests to authoritative publisher records — currently final CPython releases on `python.org` and preferred USGS earthquake magnitudes by event ID. It separates **factuality** (`supported`, `contradicted`, `insufficient_evidence`, `not_checkable`, `not_checked`) from **question coverage** (`answered`, `partially_answered`, `off_topic`, `unclear`). Ambiguous wording, stale cache headers, redirects, or outages abstain instead of guessing.
+
+---
+
 ## Quick Reference: Shipped Project Metrics
 
 | Metric | Value |
 |---|---|
-| **Automated Test Suite** | **640 passing tests** (`626` backend `pytest` + `14` frontend `vitest`), `0` errors in `ruff` & `mypy --strict` |
+| **Automated Test Suite** | **885 passing tests** (`752` backend `pytest` + `133` frontend `vitest`), `0` errors in `ruff` & `mypy --strict` |
 | **Pipeline Architecture** | 4 traced steps (`Intake → Extraction → Classification → Summarization`) |
 | **Document Types** | 5 (`contract`, `invoice`, `report`, `correspondence`, `mixed`) |
 | **Failure Categories** | 5 (`extraction_hallucination`, `misclassification`, `propagation_error`, `prompt_failure`, `context_loss`) + `unknown` |
