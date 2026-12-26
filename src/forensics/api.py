@@ -11,6 +11,7 @@ import json
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -50,6 +51,9 @@ from forensics.models import (
     FailureCategory,
     Flag,
     PromptTemplate,
+    SourceCheckRecord,
+    SourceCheckSaveRequest,
+    SourceCheckSummary,
     Tenant,
     Trace,
     TraceStatus,
@@ -1387,11 +1391,11 @@ def delete_chat_case(
     return {"deleted": True}
 
 
-def _authorize_source_check(authorization: str | None) -> None:
+def _authorize_source_check(authorization: str | None, *, scope: str = "write") -> Tenant:
     settings = get_settings()
     if not settings.auth_enabled or not settings.source_checks_enabled:
         raise HTTPException(status_code=404, detail="Source checks are not enabled")
-    get_current_tenant(authorization, scope="write")
+    return get_current_tenant(authorization, scope=scope)
 
 
 @app.post("/source-checks/preview", response_model=Preview)
@@ -1399,7 +1403,7 @@ def post_source_check_preview(
     body: SourceText,
     authorization: Annotated[str | None, Header()] = None,
 ) -> Preview:
-    _authorize_source_check(authorization)
+    _authorize_source_check(authorization, scope="write")
     return preview_source_check(body)
 
 
@@ -1408,11 +1412,102 @@ async def post_source_check(
     body: SourceRequest,
     authorization: Annotated[str | None, Header()] = None,
 ) -> SourceReport:
-    await asyncio.to_thread(_authorize_source_check, authorization)
+    await asyncio.to_thread(_authorize_source_check, authorization, scope="write")
     try:
         return await run_source_check(body)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.put("/source-checks/{check_id}", response_model=SourceCheckRecord)
+def put_source_check(
+    check_id: Annotated[str, PathParam(pattern=CHAT_ID_REGEX)],
+    body: SourceCheckSaveRequest,
+    authorization: Annotated[str | None, Header()] = None,
+) -> SourceCheckRecord:
+    """Persist or attach a source-check report with idempotent retry guarantees."""
+    tenant = _authorize_source_check(authorization, scope="write")
+    scope = tenant_scope(tenant)
+    storage = get_storage()
+    if body.case_id is not None and storage.get_chat_case(body.case_id, scope) is None:
+        raise HTTPException(status_code=404, detail="Chat case not found")
+    # Validate the report structure against the pilot contract before storing.
+    try:
+        report = SourceReport.model_validate(body.report)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid source check report: {exc}") from exc
+    if report.check_id != check_id:
+        raise HTTPException(status_code=422, detail="Report check_id must match the URL check_id")
+    retention_days = get_settings().source_check_retention_days
+    now = datetime.now(UTC)
+    expires_at = now + timedelta(days=retention_days) if retention_days > 0 else None
+    record = SourceCheckRecord(
+        check_id=check_id,
+        tenant_id=tenant.tenant_id,
+        case_id=body.case_id,
+        policy_version=report.policy_version,
+        checked_at=report.checked_at.astimezone(UTC),
+        requested_as_of=report.requested_as_of.astimezone(UTC),
+        expires_at=expires_at,
+        report_json=report.model_dump(mode="json"),
+        created_at=now,
+    )
+    try:
+        return storage.save_source_check(record)
+    except ChatCaseConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/source-checks", response_model=list[SourceCheckSummary])
+def list_source_checks(
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    case_id: Annotated[str | None, Query(pattern=CHAT_ID_REGEX)] = None,
+    authorization: Annotated[str | None, Header()] = None,
+) -> list[SourceCheckSummary]:
+    """List non-expired saved source-check reports for the current tenant."""
+    tenant = _authorize_source_check(authorization, scope="read")
+    records = get_storage().list_source_checks(
+        limit=limit,
+        offset=offset,
+        case_id=case_id,
+        tenant_id=tenant_scope(tenant),
+    )
+    return [SourceCheckSummary.from_record(record) for record in records]
+
+
+@app.post("/source-checks/purge-expired")
+def purge_expired_source_checks(
+    authorization: Annotated[str | None, Header()] = None,
+) -> dict[str, int]:
+    """Explicitly remove expired source-check reports."""
+    _authorize_source_check(authorization, scope="write")
+    return {"purged": get_storage().purge_expired_source_checks()}
+
+
+@app.get("/source-checks/{check_id}", response_model=SourceCheckRecord)
+def get_source_check(
+    check_id: Annotated[str, PathParam(pattern=CHAT_ID_REGEX)],
+    authorization: Annotated[str | None, Header()] = None,
+) -> SourceCheckRecord:
+    """Fetch one non-expired saved source-check report."""
+    tenant = _authorize_source_check(authorization, scope="read")
+    record = get_storage().get_source_check(check_id, tenant_scope(tenant))
+    if record is None:
+        raise HTTPException(status_code=404, detail="Source check report not found")
+    return record
+
+
+@app.delete("/source-checks/{check_id}")
+def delete_source_check(
+    check_id: Annotated[str, PathParam(pattern=CHAT_ID_REGEX)],
+    authorization: Annotated[str | None, Header()] = None,
+) -> dict[str, bool]:
+    """Delete one saved source-check report."""
+    tenant = _authorize_source_check(authorization, scope="write")
+    if not get_storage().delete_source_check(check_id, tenant_scope(tenant)):
+        raise HTTPException(status_code=404, detail="Source check report not found")
+    return {"deleted": True}
 
 
 # Mount static files if frontend/dist exists

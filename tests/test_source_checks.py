@@ -130,6 +130,218 @@ def test_release_end_to_end(
         assert report["evidence"] == []
 
 
+def _sample_report(check_id: str = "chk-1", claim_text: str = RELEASE) -> dict[str, Any]:
+    now = datetime.now(UTC).isoformat()
+    return {
+        "check_id": check_id,
+        "policy_version": "pilot-1",
+        "checked_at": now,
+        "requested_as_of": now,
+        "original_answer_at": None,
+        "relevance": {
+            "verdict": "partially_answered",
+            "requirements": [
+                {"text": "When was Python 3.13.0 released", "answer_span": claim_text},
+                {"text": "what is the latest patch in that series", "answer_span": None},
+            ],
+        },
+        "claims": [
+            {
+                "id": "claim-1",
+                "text": claim_text,
+                "start": 0,
+                "end": len(claim_text),
+                "kind": "python_release_date",
+                "identifier": "3.13.0",
+                "value": "2024-10-01",
+                "verdict": "contradicted",
+                "reason": "Official release date is 2024-10-07.",
+                "evidence_ids": ["ev-1"],
+            }
+        ],
+        "evidence": [],
+        "omitted_segments": 0,
+        "original_citation_detected": False,
+    }
+
+
+def test_source_check_history_crud_idempotency_and_conflict(
+    workspace: tuple[TestClient, dict[str, str], dict[str, str]],
+) -> None:
+    client, writer, reader = workspace
+    report = _sample_report("chk-crud-1")
+
+    # Read-only key cannot write or delete.
+    assert (
+        client.put("/source-checks/chk-crud-1", headers=reader, json={"report": report}).status_code
+        == 403
+    )
+
+    # Save report and verify identical retry returns 200 with same record.
+    first = client.put("/source-checks/chk-crud-1", headers=writer, json={"report": report})
+    assert first.status_code == 200
+    saved = first.json()
+    assert saved["check_id"] == "chk-crud-1"
+    assert saved["expires_at"] is not None
+
+    retry = client.put("/source-checks/chk-crud-1", headers=writer, json={"report": report})
+    assert retry.status_code == 200
+    assert retry.json()["check_id"] == "chk-crud-1"
+
+    # Changed content under the same ID returns 409.
+    changed = _sample_report("chk-crud-1", claim_text="Python 3.13.0 was released October 2, 2024.")
+    assert (
+        client.put(
+            "/source-checks/chk-crud-1", headers=writer, json={"report": changed}
+        ).status_code
+        == 409
+    )
+
+    # Mismatched URL check_id vs payload check_id returns 422.
+    assert (
+        client.put("/source-checks/chk-other", headers=writer, json={"report": report}).status_code
+        == 422
+    )
+
+    # Reader can list and fetch.
+    listed = client.get("/source-checks", headers=reader)
+    assert listed.status_code == 200
+    assert any(item["check_id"] == "chk-crud-1" for item in listed.json())
+
+    fetched = client.get("/source-checks/chk-crud-1", headers=reader)
+    assert fetched.status_code == 200
+    assert fetched.json()["report_json"]["claims"][0]["verdict"] == "contradicted"
+
+    # Delete removes it; repeated delete returns 404.
+    assert client.delete("/source-checks/chk-crud-1", headers=reader).status_code == 403
+    assert client.delete("/source-checks/chk-crud-1", headers=writer).status_code == 200
+    assert client.delete("/source-checks/chk-crud-1", headers=writer).status_code == 404
+    assert client.get("/source-checks/chk-crud-1", headers=reader).status_code == 404
+
+
+def test_source_check_expiry_and_purge(
+    workspace: tuple[TestClient, dict[str, str], dict[str, str]],
+) -> None:
+    from datetime import timedelta
+
+    from forensics.models import SourceCheckRecord
+
+    client, writer, reader = workspace
+    storage = api.get_storage()
+    now = datetime.now(UTC)
+    expired = SourceCheckRecord(
+        check_id="chk-expired",
+        tenant_id=storage.list_tenants()[0].tenant_id,
+        checked_at=now - timedelta(days=40),
+        requested_as_of=now - timedelta(days=40),
+        expires_at=now - timedelta(seconds=1),
+        report_json=_sample_report("chk-expired"),
+        created_at=now - timedelta(days=40),
+    )
+    storage.save_source_check(expired)
+
+    # Expired reports are invisible to reads and listings.
+    assert client.get("/source-checks/chk-expired", headers=reader).status_code == 404
+    assert all(
+        item["check_id"] != "chk-expired"
+        for item in client.get("/source-checks", headers=reader).json()
+    )
+
+    # Explicit purge deletes the expired row.
+    purged = client.post("/source-checks/purge-expired", headers=writer)
+    assert purged.status_code == 200
+    assert purged.json()["purged"] == 1
+
+
+def test_source_check_tenant_isolation_and_case_cascade(
+    workspace: tuple[TestClient, dict[str, str], dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CHAT_REVIEWS_ENABLED", "true")
+    reset_settings()
+    client, writer_a, _ = workspace
+    auth = api.get_auth()
+    tenant_b = auth.create_tenant("other-tenant")
+    _, key_b = auth.create_api_key(tenant_b.tenant_id, name="writer-b", scopes=["read", "write"])
+    writer_b = {"Authorization": f"Bearer {key_b}"}
+
+    # Create a chat case under tenant A.
+    case_body = {
+        "source": "chatgpt",
+        "prompt": PROMPT,
+        "reply": RELEASE,
+        "rules": [],
+        "disposition": "mistaken",
+    }
+    assert client.put("/chat/cases/case-a1", headers=writer_a, json=case_body).status_code == 200
+
+    # Tenant B cannot attach a source check to tenant A's case.
+    report = _sample_report("chk-a1")
+    assert (
+        client.put(
+            "/source-checks/chk-a1",
+            headers=writer_b,
+            json={"case_id": "case-a1", "report": report},
+        ).status_code
+        == 404
+    )
+
+    # Tenant A attaches the source check; tenant B cannot read or delete it.
+    assert (
+        client.put(
+            "/source-checks/chk-a1",
+            headers=writer_a,
+            json={"case_id": "case-a1", "report": report},
+        ).status_code
+        == 200
+    )
+    assert client.get("/source-checks/chk-a1", headers=writer_b).status_code == 404
+    assert client.delete("/source-checks/chk-a1", headers=writer_b).status_code == 404
+
+    # Deleting tenant A's chat case cascades to the attached source-check report.
+    assert client.delete("/chat/cases/case-a1", headers=writer_a).status_code == 200
+    assert client.get("/source-checks/chk-a1", headers=writer_a).status_code == 404
+
+
+def test_source_check_redaction_strips_pii(
+    workspace: tuple[TestClient, dict[str, str], dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PII_REDACTION_ENABLED", "true")
+    reset_settings()
+    client, writer, _ = workspace
+    report = _sample_report("chk-pii", claim_text="Contact alice@example.com about Python 3.13.0.")
+    response = client.put("/source-checks/chk-pii", headers=writer, json={"report": report})
+    assert response.status_code == 200
+    body = response.json()
+    assert "alice@example.com" not in str(body["report_json"])
+    assert any(item["field"] == "claims[0].text" for item in body["redactions"])
+
+
+def test_source_check_historical_timestamp_uses_save_retention_and_utc_order(
+    workspace: tuple[TestClient, dict[str, str], dict[str, str]],
+) -> None:
+    """A report checked in the past is still retained for N days from save time, in UTC."""
+    from datetime import timedelta, timezone
+
+    client, writer, reader = workspace
+    ist = timezone(timedelta(hours=5, minutes=30))
+    old_checked = (datetime.now(ist) - timedelta(days=60)).isoformat()
+    report = _sample_report("chk-tz")
+    report["checked_at"] = old_checked
+    report["requested_as_of"] = old_checked
+
+    saved = client.put("/source-checks/chk-tz", headers=writer, json={"report": report})
+    assert saved.status_code == 200
+    body = saved.json()
+    assert body["checked_at"].endswith("+00:00") or body["checked_at"].endswith("Z")
+    # Immediately visible because retention runs from save time, not historical checked_at.
+    assert client.get("/source-checks/chk-tz", headers=reader).status_code == 200
+    # Identical retry under the same content returns 200 without opening a second connection.
+    retry = client.put("/source-checks/chk-tz", headers=writer, json={"report": report})
+    assert retry.status_code == 200
+
+
 def test_outdated_uses_two_dated_rows(
     workspace: tuple[TestClient, dict[str, str], dict[str, str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

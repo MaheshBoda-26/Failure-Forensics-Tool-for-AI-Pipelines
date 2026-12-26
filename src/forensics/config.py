@@ -274,7 +274,15 @@ class Settings(BaseSettings):
 
     source_checks_enabled: bool = Field(
         default=False,
-        description="Enable transient source checks for authenticated workspaces.",
+        description="Enable source checks for authenticated workspaces.",
+    )
+    source_check_retention_days: int = Field(
+        default=30,
+        ge=0,
+        description=(
+            "Retention window in days for saved source-check reports "
+            "(0 = no automatic expiry) (SOURCE_CHECK_RETENTION_DAYS)."
+        ),
     )
 
     # --- Auth / multi-tenancy (spec 04) ---

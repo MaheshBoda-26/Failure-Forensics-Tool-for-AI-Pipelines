@@ -756,6 +756,70 @@ class ChatCaseSummary(BaseModel):
         )
 
 
+class SourceCheckSaveRequest(BaseModel):
+    """Body of `PUT /source-checks/{check_id}` to persist or attach a report."""
+
+    case_id: str | None = Field(default=None, pattern=CHAT_ID_REGEX)
+    report: dict[str, Any]
+
+
+class SourceCheckRecord(TenantScoped):
+    """A persisted, tenant-scoped source-check report with optional expiry."""
+
+    check_id: str = Field(..., pattern=CHAT_ID_REGEX)
+    case_id: str | None = Field(default=None, pattern=CHAT_ID_REGEX)
+    policy_version: str = Field(default="pilot-1", min_length=1, max_length=64)
+    checked_at: datetime
+    requested_as_of: datetime
+    expires_at: datetime | None = None
+    report_json: dict[str, Any]
+    redactions: list[ChatRedaction] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_utc_now)
+
+
+class SourceCheckSummary(BaseModel):
+    """Compact row for `GET /source-checks` history listings."""
+
+    check_id: str
+    tenant_id: str
+    case_id: str | None = None
+    policy_version: str
+    checked_at: datetime
+    requested_as_of: datetime
+    expires_at: datetime | None = None
+    relevance_verdict: str
+    claim_counts: dict[str, int] = Field(default_factory=dict)
+    redaction_count: int = 0
+    created_at: datetime
+
+    @classmethod
+    def from_record(cls, record: SourceCheckRecord) -> "SourceCheckSummary":
+        relevance = record.report_json.get("relevance")
+        relevance_verdict = (
+            str(relevance.get("verdict", "unclear")) if isinstance(relevance, dict) else "unclear"
+        )
+        claim_counts: dict[str, int] = {}
+        claims = record.report_json.get("claims")
+        if isinstance(claims, list):
+            for item in claims:
+                if isinstance(item, dict) and isinstance(item.get("verdict"), str):
+                    verdict = item["verdict"]
+                    claim_counts[verdict] = claim_counts.get(verdict, 0) + 1
+        return cls(
+            check_id=record.check_id,
+            tenant_id=record.tenant_id,
+            case_id=record.case_id,
+            policy_version=record.policy_version,
+            checked_at=record.checked_at,
+            requested_as_of=record.requested_as_of,
+            expires_at=record.expires_at,
+            relevance_verdict=relevance_verdict,
+            claim_counts=claim_counts,
+            redaction_count=len(record.redactions),
+            created_at=record.created_at,
+        )
+
+
 __all__ = [
     "API_KEY_SCOPES",
     "CHAT_FIELD_MAX_BYTES",
@@ -795,6 +859,9 @@ __all__ = [
     "JudgeVerdict",
     "PipelineOutput",
     "PromptTemplate",
+    "SourceCheckRecord",
+    "SourceCheckSaveRequest",
+    "SourceCheckSummary",
     "Span",
     "StepJudgeScore",
     "StepScore",

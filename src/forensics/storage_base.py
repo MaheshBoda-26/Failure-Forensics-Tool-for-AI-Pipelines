@@ -17,6 +17,7 @@ from forensics.models import (
     EvalRun,
     Flag,
     PromptTemplate,
+    SourceCheckRecord,
     Tenant,
     Trace,
     TraceStatus,
@@ -327,6 +328,41 @@ class StorageBase(ABC):
     @abstractmethod
     def list_chat_attempts(self, case_id: str, tenant_id: str | None = None) -> list[ChatAttempt]:
         """List a case's attempts, oldest first."""
+        ...
+
+    # --- Source check report history operations ---
+
+    @abstractmethod
+    def save_source_check(self, record: SourceCheckRecord) -> SourceCheckRecord:
+        """Persist a source-check report, returning the existing record on identical retry."""
+        ...
+
+    @abstractmethod
+    def get_source_check(
+        self, check_id: str, tenant_id: str | None = None
+    ) -> SourceCheckRecord | None:
+        """Fetch one non-expired source-check report by ID."""
+        ...
+
+    @abstractmethod
+    def list_source_checks(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        case_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> list[SourceCheckRecord]:
+        """List non-expired source-check reports, newest first."""
+        ...
+
+    @abstractmethod
+    def delete_source_check(self, check_id: str, tenant_id: str | None = None) -> bool:
+        """Delete one source-check report. False when it does not exist."""
+        ...
+
+    @abstractmethod
+    def purge_expired_source_checks(self, now: datetime | None = None) -> int:
+        """Delete all source-check reports whose `expires_at` has passed."""
         ...
 
 

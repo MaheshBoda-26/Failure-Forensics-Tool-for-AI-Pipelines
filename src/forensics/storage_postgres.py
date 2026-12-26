@@ -27,6 +27,7 @@ from forensics.models import (
     EvalRun,
     Flag,
     PromptTemplate,
+    SourceCheckRecord,
     Tenant,
     Trace,
     TraceStatus,
@@ -538,6 +539,36 @@ class PostgresStorage(StorageBase):
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chat_attempts_case "
                 "ON chat_attempts(tenant_id, case_id, created_at)"
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS source_checks (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    check_id TEXT NOT NULL,
+                    case_id TEXT,
+                    policy_version TEXT NOT NULL,
+                    checked_at TIMESTAMPTZ NOT NULL,
+                    requested_as_of TIMESTAMPTZ NOT NULL,
+                    expires_at TIMESTAMPTZ,
+                    report_json JSONB NOT NULL,
+                    redactions JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    fingerprint TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (tenant_id, check_id),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id)
+                )
+                """
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_source_checks_tenant_created "
+                "ON source_checks(tenant_id, created_at DESC)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_source_checks_case "
+                "ON source_checks(tenant_id, case_id, checked_at DESC)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_source_checks_expires ON source_checks(expires_at)"
             )
 
             # Widening migrations for databases created before the columns existed.
@@ -1669,6 +1700,7 @@ class PostgresStorage(StorageBase):
         params: list[Any] = [case_id] + ([tenant_id] if tenant_id is not None else [])
         async with self._conn() as conn, conn.transaction():
             await conn.execute(f"DELETE FROM chat_attempts WHERE case_id = $1{scope}", *params)
+            await conn.execute(f"DELETE FROM source_checks WHERE case_id = $1{scope}", *params)
             status = await conn.execute(
                 f"DELETE FROM chat_cases WHERE case_id = $1{scope}", *params
             )
@@ -1734,6 +1766,158 @@ class PostgresStorage(StorageBase):
         async with self._conn() as conn:
             rows = await conn.fetch(sql, *params)
         return [self._load_chat_attempt_row(row) for row in rows]
+
+    # --- Source check report history operations ---
+
+    def save_source_check(self, record: SourceCheckRecord) -> SourceCheckRecord:
+        return self._run_coro(self._async_save_source_check(record))
+
+    def get_source_check(
+        self, check_id: str, tenant_id: str | None = None
+    ) -> SourceCheckRecord | None:
+        return self._run_coro(self._async_get_source_check(check_id, tenant_id))
+
+    def list_source_checks(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        case_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> list[SourceCheckRecord]:
+        return self._run_coro(self._async_list_source_checks(limit, offset, case_id, tenant_id))
+
+    def delete_source_check(self, check_id: str, tenant_id: str | None = None) -> bool:
+        return self._run_coro(self._async_delete_source_check(check_id, tenant_id))
+
+    def purge_expired_source_checks(self, now: datetime | None = None) -> int:
+        return self._run_coro(self._async_purge_expired_source_checks(now))
+
+    def _load_source_check_row(self, row: asyncpg.Record) -> SourceCheckRecord:
+        data = dict(row)
+        data.pop("fingerprint", None)
+        data["report_json"] = (
+            json.loads(data["report_json"])
+            if isinstance(data["report_json"], str)
+            else data["report_json"]
+        )
+        data["redactions"] = (
+            json.loads(data["redactions"])
+            if isinstance(data["redactions"], str)
+            else data["redactions"]
+        )
+        return SourceCheckRecord.model_validate(data)
+
+    async def _async_save_source_check(self, record: SourceCheckRecord) -> SourceCheckRecord:
+        from forensics.chat_reviews import (
+            ChatCaseConflictError,
+            redact_source_check_record,
+            source_check_fingerprint,
+        )
+
+        saved = redact_source_check_record(record)
+        fingerprint = source_check_fingerprint(saved)
+        async with self._conn() as conn:
+            if saved.case_id is not None:
+                parent = await conn.fetchrow(
+                    "SELECT 1 FROM chat_cases WHERE tenant_id = $1 AND case_id = $2",
+                    saved.tenant_id,
+                    saved.case_id,
+                )
+                if parent is None:
+                    raise ChatCaseConflictError(f"chat case {saved.case_id!r} does not exist")
+            existing = await conn.fetchrow(
+                "SELECT * FROM source_checks WHERE tenant_id = $1 AND check_id = $2 FOR UPDATE",
+                saved.tenant_id,
+                saved.check_id,
+            )
+            if existing is not None:
+                if existing["fingerprint"] == fingerprint:
+                    return self._load_source_check_row(existing)
+                raise ChatCaseConflictError(
+                    f"source check {saved.check_id!r} already exists with different content"
+                )
+            await conn.execute(
+                """
+                INSERT INTO source_checks
+                (tenant_id, check_id, case_id, policy_version, checked_at,
+                 requested_as_of, expires_at, report_json, redactions,
+                 fingerprint, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11)
+                """,
+                saved.tenant_id,
+                saved.check_id,
+                saved.case_id,
+                saved.policy_version,
+                saved.checked_at,
+                saved.requested_as_of,
+                saved.expires_at,
+                json.dumps(saved.report_json, ensure_ascii=False),
+                json.dumps([item.model_dump(mode="json") for item in saved.redactions]),
+                fingerprint,
+                saved.created_at,
+            )
+        return saved
+
+    async def _async_get_source_check(
+        self, check_id: str, tenant_id: str | None = None
+    ) -> SourceCheckRecord | None:
+        now = datetime.now(UTC)
+        sql = (
+            "SELECT * FROM source_checks WHERE check_id = $1 "
+            "AND (expires_at IS NULL OR expires_at > $2)"
+        )
+        params: list[Any] = [check_id, now]
+        if tenant_id is not None:
+            sql += " AND tenant_id = $3"
+            params.append(tenant_id)
+        async with self._conn() as conn:
+            row = await conn.fetchrow(sql, *params)
+        return self._load_source_check_row(row) if row is not None else None
+
+    async def _async_list_source_checks(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        case_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> list[SourceCheckRecord]:
+        now = datetime.now(UTC)
+        conditions = ["(expires_at IS NULL OR expires_at > $1)"]
+        params: list[Any] = [now]
+        if tenant_id is not None:
+            params.append(tenant_id)
+            conditions.append(f"tenant_id = ${len(params)}")
+        if case_id is not None:
+            params.append(case_id)
+            conditions.append(f"case_id = ${len(params)}")
+        params.extend([limit, offset])
+        sql = (
+            f"SELECT * FROM source_checks WHERE {' AND '.join(conditions)} "
+            f"ORDER BY checked_at DESC, check_id DESC "
+            f"LIMIT ${len(params) - 1} OFFSET ${len(params)}"
+        )
+        async with self._conn() as conn:
+            rows = await conn.fetch(sql, *params)
+        return [self._load_source_check_row(row) for row in rows]
+
+    async def _async_delete_source_check(self, check_id: str, tenant_id: str | None = None) -> bool:
+        sql = "DELETE FROM source_checks WHERE check_id = $1"
+        params: list[Any] = [check_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = $2"
+            params.append(tenant_id)
+        async with self._conn() as conn:
+            result = await conn.execute(sql, *params)
+        return int(result.split()[-1]) > 0
+
+    async def _async_purge_expired_source_checks(self, now: datetime | None = None) -> int:
+        cutoff = now or datetime.now(UTC)
+        async with self._conn() as conn:
+            result = await conn.execute(
+                "DELETE FROM source_checks WHERE expires_at IS NOT NULL AND expires_at <= $1",
+                cutoff,
+            )
+        return int(result.split()[-1])
 
 
 __all__ = ["PostgresStorage"]

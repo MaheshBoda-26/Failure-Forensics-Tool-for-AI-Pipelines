@@ -25,6 +25,7 @@ from forensics.models import (
     EvalRun,
     Flag,
     PromptTemplate,
+    SourceCheckRecord,
     Tenant,
     Trace,
     TraceStatus,
@@ -306,6 +307,36 @@ class Storage(StorageBase):
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chat_attempts_case "
                 "ON chat_attempts(tenant_id, case_id, created_at)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS source_checks (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    check_id TEXT NOT NULL,
+                    case_id TEXT,
+                    policy_version TEXT NOT NULL,
+                    checked_at TEXT NOT NULL,
+                    requested_as_of TEXT NOT NULL,
+                    expires_at TEXT,
+                    report_json TEXT NOT NULL,
+                    redactions TEXT NOT NULL DEFAULT '[]',
+                    fingerprint TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, check_id),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_source_checks_tenant_created "
+                "ON source_checks(tenant_id, created_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_source_checks_case "
+                "ON source_checks(tenant_id, case_id, checked_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_source_checks_expires ON source_checks(expires_at)"
             )
 
             conn.commit()
@@ -1296,6 +1327,13 @@ class Storage(StorageBase):
                 attempt_sql += " AND tenant_id = ?"
                 attempt_params.append(tenant_id)
             conn.execute(attempt_sql, attempt_params)
+            # Remove any source-check reports explicitly attached to this case.
+            sc_sql = "DELETE FROM source_checks WHERE case_id = ?"
+            sc_params: list[Any] = [case_id]
+            if tenant_id is not None:
+                sc_sql += " AND tenant_id = ?"
+                sc_params.append(tenant_id)
+            conn.execute(sc_sql, sc_params)
             cursor = conn.execute(sql, params)
             return cursor.rowcount > 0
 
@@ -1374,3 +1412,139 @@ class Storage(StorageBase):
             rows = cursor.fetchall()
             cols = [d[0] for d in cursor.description]
             return [self._load_chat_attempt_row(row, cols) for row in rows]
+
+    # --- Source check report history operations ---
+
+    @staticmethod
+    def _load_source_check_row(row: Any, cols: list[str]) -> SourceCheckRecord:
+        data = dict(zip(cols, row, strict=False))
+        data.pop("fingerprint", None)
+        data["report_json"] = json.loads(data["report_json"])
+        data["redactions"] = json.loads(data["redactions"])
+        return SourceCheckRecord.model_validate(data)
+
+    @staticmethod
+    def _utc_iso(value: datetime) -> str:
+        """Normalize a timestamp to UTC ISO-8601 for correct SQLite lexicographical ordering."""
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC).isoformat()
+        return value.astimezone(UTC).isoformat()
+
+    def save_source_check(self, record: SourceCheckRecord) -> SourceCheckRecord:
+        from forensics.chat_reviews import (
+            ChatCaseConflictError,
+            redact_source_check_record,
+            source_check_fingerprint,
+        )
+
+        saved = redact_source_check_record(record)
+        fingerprint = source_check_fingerprint(saved)
+        with self._conn() as conn:
+            if saved.case_id is not None:
+                parent = conn.execute(
+                    "SELECT 1 FROM chat_cases WHERE tenant_id = ? AND case_id = ?",
+                    (saved.tenant_id, saved.case_id),
+                ).fetchone()
+                if parent is None:
+                    raise ChatCaseConflictError(f"chat case {saved.case_id!r} does not exist")
+            cursor = conn.execute(
+                "SELECT * FROM source_checks WHERE tenant_id = ? AND check_id = ?",
+                (saved.tenant_id, saved.check_id),
+            )
+            existing = cursor.fetchone()
+            if existing is not None:
+                cols = [d[0] for d in cursor.description]
+                fp_index = cols.index("fingerprint")
+                if existing[fp_index] == fingerprint:
+                    return self._load_source_check_row(existing, cols)
+                raise ChatCaseConflictError(
+                    f"source check {saved.check_id!r} already exists with different content"
+                )
+            conn.execute(
+                """
+                INSERT INTO source_checks
+                (tenant_id, check_id, case_id, policy_version, checked_at,
+                 requested_as_of, expires_at, report_json, redactions,
+                 fingerprint, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    saved.tenant_id,
+                    saved.check_id,
+                    saved.case_id,
+                    saved.policy_version,
+                    self._utc_iso(saved.checked_at),
+                    self._utc_iso(saved.requested_as_of),
+                    self._utc_iso(saved.expires_at) if saved.expires_at is not None else None,
+                    json.dumps(saved.report_json, ensure_ascii=False),
+                    json.dumps([item.model_dump(mode="json") for item in saved.redactions]),
+                    fingerprint,
+                    self._utc_iso(saved.created_at),
+                ),
+            )
+        return saved
+
+    def get_source_check(
+        self, check_id: str, tenant_id: str | None = None
+    ) -> SourceCheckRecord | None:
+        now_iso = datetime.now(UTC).isoformat()
+        sql = (
+            "SELECT * FROM source_checks WHERE check_id = ? "
+            "AND (expires_at IS NULL OR expires_at > ?)"
+        )
+        params: list[Any] = [check_id, now_iso]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        with self._conn() as conn:
+            cursor = conn.execute(sql, params)
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return self._load_source_check_row(row, [d[0] for d in cursor.description])
+
+    def list_source_checks(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        case_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> list[SourceCheckRecord]:
+        now_iso = datetime.now(UTC).isoformat()
+        conditions = ["(expires_at IS NULL OR expires_at > ?)"]
+        params: list[Any] = [now_iso]
+        if tenant_id is not None:
+            conditions.append("tenant_id = ?")
+            params.append(tenant_id)
+        if case_id is not None:
+            conditions.append("case_id = ?")
+            params.append(case_id)
+        sql = (
+            f"SELECT * FROM source_checks WHERE {' AND '.join(conditions)} "
+            "ORDER BY checked_at DESC, check_id DESC LIMIT ? OFFSET ?"
+        )
+        params.extend([limit, offset])
+        with self._conn() as conn:
+            cursor = conn.execute(sql, params)
+            rows = cursor.fetchall()
+            cols = [d[0] for d in cursor.description]
+            return [self._load_source_check_row(row, cols) for row in rows]
+
+    def delete_source_check(self, check_id: str, tenant_id: str | None = None) -> bool:
+        sql = "DELETE FROM source_checks WHERE check_id = ?"
+        params: list[Any] = [check_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        with self._conn() as conn:
+            cursor = conn.execute(sql, params)
+            return cursor.rowcount > 0
+
+    def purge_expired_source_checks(self, now: datetime | None = None) -> int:
+        cutoff = (now or datetime.now(UTC)).isoformat()
+        with self._conn() as conn:
+            cursor = conn.execute(
+                "DELETE FROM source_checks WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (cutoff,),
+            )
+            return cursor.rowcount

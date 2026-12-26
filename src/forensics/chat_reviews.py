@@ -13,8 +13,10 @@ must agree on them exactly:
   retry of the same request compares equal even when redaction rewrote it.
 """
 
+import copy
 import hashlib
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 from forensics.models import (
@@ -22,6 +24,7 @@ from forensics.models import (
     ChatCase,
     ChatRedaction,
     ChatRule,
+    SourceCheckRecord,
 )
 from forensics.pii import PIIRedactor, create_redactor_from_settings
 
@@ -135,10 +138,73 @@ def chat_attempt_fingerprint(attempt: ChatAttempt) -> str:
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
+def redact_source_check_record(
+    record: SourceCheckRecord, redactor: PIIRedactor | None = None
+) -> SourceCheckRecord:
+    """Return `record` with claim and requirement text scrubbed when PII redaction is enabled."""
+    redactor = redactor or create_redactor_from_settings()
+    if not redactor.enabled:
+        return record.model_copy(update={"redactions": []})
+
+    indicators: list[ChatRedaction] = []
+    report = copy.deepcopy(record.report_json)
+
+    claims = report.get("claims")
+    if isinstance(claims, list):
+        for index, claim in enumerate(claims):
+            if isinstance(claim, dict) and isinstance(claim.get("text"), str):
+                claim["text"] = _redact_text(
+                    redactor, claim["text"], f"claims[{index}].text", indicators
+                )
+
+    relevance = report.get("relevance")
+    if isinstance(relevance, dict):
+        requirements = relevance.get("requirements")
+        if isinstance(requirements, list):
+            for index, req in enumerate(requirements):
+                if isinstance(req, dict):
+                    if isinstance(req.get("text"), str):
+                        req["text"] = _redact_text(
+                            redactor, req["text"], f"requirements[{index}].text", indicators
+                        )
+                    if isinstance(req.get("answer_span"), str):
+                        req["answer_span"] = _redact_text(
+                            redactor,
+                            req["answer_span"],
+                            f"requirements[{index}].answer_span",
+                            indicators,
+                        )
+
+    return record.model_copy(update={"report_json": report, "redactions": indicators})
+
+
+def source_check_fingerprint(record: SourceCheckRecord) -> str:
+    """Stable digest of the saved source-check representation, excluding server timestamps."""
+    payload = {
+        "check_id": record.check_id,
+        "case_id": record.case_id,
+        "policy_version": record.policy_version,
+        "checked_at": _utc_iso(record.checked_at),
+        "requested_as_of": _utc_iso(record.requested_as_of),
+        "report_json": record.report_json,
+        "redactions": [item.model_dump(mode="json") for item in record.redactions],
+    }
+    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
+
+
+def _utc_iso(value: datetime) -> str:
+    """Normalize a datetime to UTC ISO-8601 so SQLite string order matches time order."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC).isoformat()
+    return value.astimezone(UTC).isoformat()
+
+
 __all__ = [
     "ChatCaseConflictError",
     "chat_attempt_fingerprint",
     "chat_case_fingerprint",
     "redact_chat_attempt",
     "redact_chat_case",
+    "redact_source_check_record",
+    "source_check_fingerprint",
 ]

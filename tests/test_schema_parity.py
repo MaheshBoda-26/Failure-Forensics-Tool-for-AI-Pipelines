@@ -64,7 +64,9 @@ def _postgres_schema() -> dict[str, set[str]]:
             if not stripped:
                 continue
             # Skip table constraints; keep the leading identifier of each column.
-            if stripped.upper().startswith(("PRIMARY KEY", "FOREIGN KEY", "UNIQUE", "CHECK")):
+            if stripped.upper().startswith(
+                ("PRIMARY KEY", "FOREIGN KEY", "UNIQUE", "CHECK ", "CHECK(")
+            ):
                 continue
             columns.add(stripped.split()[0])
         schema[table] = columns
